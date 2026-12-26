@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+local.properties
+__pycache__/
+# musicas baixadas nunca vao para o repositorio
+trabalho/
+saida/
+*.m4a
+*.zip

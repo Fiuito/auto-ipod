@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """autoipod: playlist do YouTube -> ZIP de M4A com tags e capas, para iPod/iTunes."""
-import io, json, os, re, shutil, threading, time, zipfile
+import io, json, os, re, shutil, tempfile, threading, time, zipfile
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-import yt_dlp
 from flask import Flask, abort, redirect, render_template_string, request
 from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image
+
+try:  # dentro do APK (Chaquopy) o download e feito pelo youtubedl-android
+    from java import jclass
+    Ponte = jclass("com.fiuito.autoipod.Ponte")
+except ImportError:  # Termux / PC
+    Ponte = None
+    import yt_dlp
 
 BASE = Path(__file__).resolve().parent
 TRABALHO = BASE / "trabalho"
@@ -19,10 +25,11 @@ if not SAIDA.exists():
 UA = {"User-Agent": "autoipod/1.0 (uso pessoal; https://musicbrainz.org)"}
 
 app = Flask(__name__)
-estado = {"fase": "parado", "msg": "", "pasta": None, "faixas": [], "nome": "", "falhas": [], "zip": ""}
+estado = {"fase": "parado", "msg": "", "pasta": None, "faixas": [], "nome": "", "falhas": [], "zip": "", "aviso": ""}
 trava = threading.Lock()
+cancelamento = threading.Event()  # um por download
 ultimo = {}
-VERSAO = 3
+VERSAO = 4
 
 
 def limpar_nome(s, padrao="Desconhecido"):
@@ -32,7 +39,9 @@ def limpar_nome(s, padrao="Desconhecido"):
 
 def limpar_titulo(t):
     lixo = r"official|oficial|video|v[ií]deo|clipe|lyrics?|letra|legendado|tradu[cç][aã]o|audio|[aá]udio|visuali[sz]er|remaster(?:ed)?|\bhd\b|\b4k\b|\bmv\b"
-    t = re.sub(r"[\(\[\{][^\)\]\}]*(?:%s|\b(?:19|20)\d\d\b)[^\)\]\}]*[\)\]\}]" % lixo, "", t or "", flags=re.I)
+    t = re.sub(r"[\(\[\{][^\)\]\}]*(?:%s)[^\)\]\}]*[\)\]\}]" % lixo, "", t or "", flags=re.I)
+    ano = r"[\(\[\{](?![^\)\]\}]*\b(?:live|ao vivo|acoustic|ac[uú]stico|remix)\b)[^\)\]\}]*\b(?:19|20)\d\d\b[^\)\]\}]*[\)\]\}]"
+    t = re.sub(ano, "", t, flags=re.I)
     t = re.sub(r"\|.*(?:%s).*$" % lixo, "", t, flags=re.I)
     fim = r"(?:\+\s*(?:lyrics?|letra)|w/\s*lyrics?|with lyrics|lyrics|(?:official|oficial)(?:\s+music)?(?:\s+(?:video|audio))?|music video|\bhd|\b4k)"
     for _ in range(3):
@@ -98,6 +107,41 @@ def homonimo(album, artista):
     return limpo.strip().lower() == (artista or "").strip().lower()
 
 
+TIPOS = {"live": r"\b(?:live|ao vivo)\b", "acustico": r"\b(?:acoustic|ac[uú]stico|unplugged)\b", "remix": r"\bremix\b"}
+
+
+def tipos(texto):
+    return {nome for nome, rx in TIPOS.items() if re.search(rx, texto or "", re.I)}
+
+
+def pedida(titulo):
+    """Versao que o titulo pede: so olha parenteses e sufixo, para nao confundir 'Live and Let Die'."""
+    return tipos(" ".join(re.findall(r"[\(\[]([^\)\]]*)[\)\]]", titulo) + re.findall(r"\s-\s(.+)$", titulo)))
+
+
+def base(t):
+    t = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", t or "")
+    return re.sub(r"\s+-\s+.*\b(?:live|ao vivo|acoustic|ac[uú]stico|remix|unplugged)\b.*$", "", t, flags=re.I).strip() or t
+
+
+def norm(t):
+    return re.sub(r"\W+", "", (t or "").lower())
+
+
+def confere(titulo, artista, nome, nome_art):
+    """(aceita, tem_certeza). Sem artista (busca livre), so ha certeza se os dois aparecem no titulo."""
+    if pedida(titulo):
+        titulo, nome = base(titulo), base(nome)
+    else:
+        nome = sem_extras(nome)
+    if artista:
+        return parecido(titulo, nome) >= 0.85 and parecido(artista, nome_art) >= 0.8, True
+    q = norm(titulo)
+    if len(norm(nome)) >= 4 and len(norm(nome_art)) >= 4 and norm(nome) in q and norm(nome_art) in q:
+        return True, True
+    return parecido(titulo, nome) >= 0.9, False
+
+
 def pedir(url, params, intervalo, chave, log):
     for tentativa in range(3):
         espera = intervalo - (time.time() - ultimo.get(chave, 0))
@@ -116,18 +160,21 @@ def pedir(url, params, intervalo, chave, log):
 
 
 def buscar_itunes(titulo, artista, duracao, log):
+    quer = pedida(titulo)
     for pais in ("BR", "US"):
         dados = pedir("https://itunes.apple.com/search",
-                      {"term": "%s %s" % (artista, titulo), "entity": "song", "limit": 50, "country": pais}, 3.1, "iTunes", log)
+                      {"term": " ".join([artista, base(titulo) if quer else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 3.1, "iTunes", log)
         opcoes = []
         for g in dados.get("results", []):
-            if parecido(titulo, sem_extras(g.get("trackName"))) < 0.85 or parecido(artista, g.get("artistName")) < 0.8:
+            aceita, firme = confere(titulo, artista, g.get("trackName"), g.get("artistName"))
+            tem = tipos("%s %s" % (g.get("trackName"), g.get("collectionName")))
+            if not aceita or not quer <= tem:
                 continue
             album = g.get("collectionName") or ""
             coletanea = bool(COLETANEA.search(album)) or g.get("collectionArtistName") == "Various Artists"
             mesmo_nome = homonimo(album, g.get("artistName"))
             single = bool(re.search(r" - (Single|EP)$", album))
-            versao = bool(re.search(r"\b(live|remix|ao vivo|instrumental)\b", "%s %s" % (g.get("trackName"), album), re.I))
+            versao = bool((tem - quer) & {"live", "remix"}) or bool(re.search(r"\binstrumental\b", "%s %s" % (g.get("trackName"), album), re.I))
             dif = abs(g["trackTimeMillis"] / 1000 - duracao) if g.get("trackTimeMillis") and duracao else 30
             data = (g.get("releaseDate") or "9999")[:10]
             extra = bool(re.search(r"deluxe|expanded|anniversary|edition", album, re.I))
@@ -136,7 +183,7 @@ def buscar_itunes(titulo, artista, duracao, log):
             opcoes.append((ordem, {"titulo": sem_extras(g["trackName"]), "artista": g["artistName"],
                                    "album": re.sub(r" - (Single|EP)$", "", album), "ano": data[:4] if data != "9999" else "",
                                    "faixa": str(g.get("trackNumber") or ""), "capas": [arte] if arte else [],
-                                   "certo": not (coletanea or versao or mesmo_nome), "coletanea": coletanea}))
+                                   "certo": firme and not (coletanea or versao or mesmo_nome), "coletanea": coletanea}))
         if opcoes:
             return min(opcoes, key=lambda o: o[0])[1]
     return None
@@ -153,18 +200,28 @@ def numero_da_faixa(release, titulo, log):
 
 def buscar_mb(titulo, artista, duracao, log):
     aspas = lambda s: '"' + s.replace("\\", " ").replace('"', " ") + '"'
-    q = "recording:%s AND artist:%s AND status:official" % (aspas(titulo), aspas(artista))
+    quer = pedida(titulo)
+    q = "recording:%s AND status:official" % aspas(base(titulo) if quer else titulo)
+    if artista:
+        q += " AND artist:%s" % aspas(artista)
     dados = pedir("https://musicbrainz.org/ws/2/recording", {"query": q, "fmt": "json", "limit": 100}, 1.1, "MusicBrainz", log)
     opcoes = []
     for g in dados.get("recordings", []):
         nome_art = "".join(c.get("name", "") + c.get("joinphrase", "") for c in g.get("artist-credit", []))
-        if g.get("score", 0) < 80 or parecido(titulo, sem_extras(g.get("title"))) < 0.85 or parecido(artista, nome_art) < 0.8:
+        aceita, firme = confere(titulo, artista, g.get("title"), nome_art)
+        if g.get("score", 0) < 80 or not aceita:
             continue
         dif = abs(g["length"] / 1000 - duracao) if g.get("length") and duracao else 30
         for rel in g.get("releases", []):
             grupo = rel.get("release-group", {})
             album = rel.get("title", "")
-            coletanea = bool(grupo.get("secondary-types")) or bool(COLETANEA.search(album))
+            secundarios = list(grupo.get("secondary-types") or [])
+            tem = tipos(" ".join([g.get("title", ""), g.get("disambiguation", ""), album] + secundarios))
+            if not quer <= tem:
+                continue
+            if "live" in quer:
+                secundarios = [x for x in secundarios if x != "Live"]
+            coletanea = bool(secundarios) or bool(COLETANEA.search(album))
             data = rel.get("date") or "9999"
             midias = rel.get("media") or []
             faixa = midias[0]["track"][0].get("number", "") if midias and midias[0].get("track") else ""
@@ -174,7 +231,7 @@ def buscar_mb(titulo, artista, duracao, log):
                                    "release": rel.get("id"),
                                    "capas": ["https://coverartarchive.org/release/%s/front-500" % rel.get("id"),
                                              "https://coverartarchive.org/release-group/%s/front-500" % grupo.get("id")],
-                                   "certo": not (coletanea or homonimo(album, nome_art)) and dif < 10, "coletanea": coletanea}))
+                                   "certo": firme and not (coletanea or homonimo(album, nome_art)) and dif < 10, "coletanea": coletanea}))
     if not opcoes:
         return None
     r = min(opcoes, key=lambda o: o[0])[1]
@@ -183,11 +240,28 @@ def buscar_mb(titulo, artista, duracao, log):
     return r
 
 
+def sem_separador(info):
+    """'Artista Musica' sem hifen: tenta as 1 a 3 primeiras palavras como artista e, por fim, busca livre."""
+    titulo = limpar_titulo(info.get("title"))
+    if info.get("track") or re.search(r"\s[-–—|]\s|\bby\s", titulo, re.I):
+        return []
+    palavras = titulo.split()
+    pares = [(" ".join(palavras[n:]), " ".join(palavras[:n])) for n in (3, 2, 1)
+             if len(palavras) > n and not palavras[n].startswith(("(", "["))]
+    return pares + [(titulo, "")]
+
+
 def identificar(info, log):
     pares, dur = candidatos(info), info.get("duration")
     reserva = None
     for busca in (buscar_itunes, buscar_mb):
         for titulo, artista in pares:
+            r = busca(titulo, artista, dur, log)
+            if r and not r["coletanea"]:
+                return r, pares[0]
+            reserva = reserva or r
+    for busca in (buscar_itunes, buscar_mb):
+        for titulo, artista in sem_separador(info):
             r = busca(titulo, artista, dur, log)
             if r and not r["coletanea"]:
                 return r, pares[0]
@@ -219,45 +293,97 @@ def opcoes_ydl(**extra):
     return {"quiet": True, "no_warnings": True, "noprogress": True, "js_runtimes": {"node": {}}, **extra}
 
 
-def processar(url):
+def ler_json(saida):
+    """A ultima linha que comeca com { e o JSON; avisos podem vir antes."""
+    return json.loads([x for x in str(saida).splitlines() if x.startswith("{")][-1])
+
+
+def listar_playlist(url):
+    if Ponte:
+        return ler_json(Ponte.listar(url))
+    with yt_dlp.YoutubeDL(opcoes_ydl(extract_flat="in_playlist")) as y:
+        return y.extract_info(url, download=False)
+
+
+def obter_video(vid, pasta, baixar):
+    url = "https://www.youtube.com/watch?v=" + vid
+    if Ponte:
+        return ler_json(Ponte.obter(url, str(pasta), baixar))
+    ydl = opcoes_ydl(format="bestaudio[ext=m4a]/bestaudio", noplaylist=True,
+                     outtmpl=str(pasta / "%(id)s.%(ext)s"),
+                     postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}])
+    with yt_dlp.YoutubeDL(ydl) as y:
+        return y.extract_info(url, download=baixar)
+
+
+def marcar(cancelado, **mudancas):
+    """So altera a tela se este download nao foi cancelado."""
+    with trava:
+        if not cancelado.is_set():
+            estado.update(**mudancas)
+
+
+def baixar_audio(vid, pasta, audio, cancelado):
+    """Baixa numa pasta temporaria: um cancelamento nunca deixa M4A pela metade no cache."""
+    temp = Path(tempfile.mkdtemp(prefix="tmp-", dir=pasta))
     try:
-        estado.update(fase="baixando", msg="Lendo a playlist...", faixas=[], falhas=[], zip="")
-        with yt_dlp.YoutubeDL(opcoes_ydl(extract_flat="in_playlist")) as y:
-            pl = y.extract_info(url, download=False)
+        info = obter_video(vid, temp, True)
+        if not cancelado.is_set() and (temp / audio.name).exists():
+            os.replace(temp / audio.name, audio)
+        return info
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
+def processar(url, cancelado):
+    faixas, falhas = [], []
+    try:
+        marcar(cancelado, msg="Lendo a playlist...", faixas=faixas, falhas=falhas, zip="", aviso="")
+        pl = listar_playlist(url)
+        if cancelado.is_set():
+            return
+        if Ponte:
+            marcar(cancelado, aviso=str(Ponte.aviso()))
         itens = [e for e in (pl.get("entries") or [pl]) if e and e.get("id")]
         if not itens:
             raise RuntimeError("Nenhum video encontrado. A playlist e privada?")
         pasta = TRABALHO / limpar_nome(pl.get("id"))
         pasta.mkdir(parents=True, exist_ok=True)
-        estado.update(pasta=pasta, nome=pl.get("title") or "Playlist")
+        marcar(cancelado, pasta=pasta, nome=pl.get("title") or "Playlist")
         for i, item in enumerate(itens, 1):
+            if cancelado.is_set():
+                return
             vid = item["id"]
-            estado["msg"] = "Musica %d de %d: %s" % (i, len(itens), item.get("title") or vid)
+            marcar(cancelado, msg="Musica %d de %d: %s" % (i, len(itens), item.get("title") or vid))
             ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
             if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
                 salva = json.loads(ficha.read_text())
                 if salva.get("v") == VERSAO:
-                    estado["faixas"].append(salva)
+                    faixas.append(salva)
                     continue
             info, erro = None, ""
             for tentativa in range(3):
                 try:
-                    ydl = opcoes_ydl(format="bestaudio[ext=m4a]/bestaudio", noplaylist=True,
-                                     outtmpl=str(pasta / "%(id)s.%(ext)s"),
-                                     postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}])
-                    with yt_dlp.YoutubeDL(ydl) as y:
-                        info = y.extract_info("https://www.youtube.com/watch?v=" + vid, download=not audio.exists())
+                    if audio.exists():
+                        info = obter_video(vid, pasta, False)
+                    else:
+                        info = baixar_audio(vid, pasta, audio, cancelado)
                     if audio.exists():
                         break
                     info, erro = None, "o arquivo M4A nao foi criado"
                 except Exception as e:
                     erro = str(e)
-                time.sleep(3 * (tentativa + 1))
+                if cancelado.wait(3 * (tentativa + 1)):
+                    return
+            if cancelado.is_set():
+                return
             if not info:
-                estado["falhas"].append("%s: %s" % (item.get("title") or vid, erro[:200]))
+                falhas.append("%s: %s" % (item.get("title") or vid, erro[:200]))
                 continue
             log = []
             achado, (titulo, artista) = identificar(info, log)
+            if cancelado.is_set():
+                return
             f = {"id": vid, "v": VERSAO, "titulo": titulo, "artista": artista, "album": info.get("album") or "", "faixa": "",
                  "ano": str(info.get("release_year") or ""), "certo": False, "capa": False,
                  "original": info.get("title") or "", "canal": info.get("uploader") or "", "log": log}
@@ -268,17 +394,22 @@ def processar(url):
             f["album"] = f["album"] or "Desconhecido"
             f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], pasta / (vid + ".jpg"))
             ficha.write_text(json.dumps(f))
-            estado["faixas"].append(f)
-        SAIDA.mkdir(parents=True, exist_ok=True)
-        (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(estado["faixas"], ensure_ascii=False, indent=1), encoding="utf-8")
-        estado.update(fase="revisar", msg="")
+            faixas.append(f)
+        try:
+            SAIDA.mkdir(parents=True, exist_ok=True)
+            (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(faixas, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError as e:
+            print("Relatorio nao salvo:", e)
+        marcar(cancelado, fase="revisar", msg="")
     except Exception as e:
-        estado.update(fase="erro", msg=str(e)[:400])
+        marcar(cancelado, fase="erro", msg=str(e)[:400])
 
 
 def gerar_zip(pasta, nome, faixas):
     SAIDA.mkdir(parents=True, exist_ok=True)
-    destino = SAIDA / ("autoipod - %s.zip" % limpar_nome(nome))
+    destino, n = SAIDA / ("autoipod - %s.zip" % limpar_nome(nome)), 2
+    while destino.exists() and not os.access(destino, os.W_OK):  # arquivo de uma instalacao anterior
+        destino, n = SAIDA / ("autoipod - %s (%d).zip" % (limpar_nome(nome), n)), n + 1
     usados, lista = set(), ["#EXTM3U"]
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_STORED) as z:
         for f in faixas:
@@ -315,13 +446,16 @@ PAGINA = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
 input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px solid #aaa;border-radius:8px;padding:8px;margin:10px 0}
 .d{border-color:#d80;border-width:3px}img{width:90px}</style>
 <h1>autoipod</h1>
-{% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Deixe o Termux aberto.</p>{% endif %}
+{% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Baixando em segundo plano...</p>
+<form method=post action=/cancelar><button>Cancelar download</button></form>{% endif %}
+{% if e.aviso %}<p><small>{{e.aviso}}</small></p>{% endif %}
 {% if e.fase == 'erro' %}<p><b>Erro:</b> {{e.msg}}</p>{% endif %}
 {% if e.fase == 'pronto' %}<p><b>Pronto!</b> Salvo em: {{e.zip}}</p>{% endif %}
 {% if e.falhas %}<p><b>Não baixaram:</b></p><ul>{% for x in e.falhas %}<li>{{x}}</li>{% endfor %}</ul>{% endif %}
-{% if e.fase in ('parado','erro','pronto') %}<form method=post action=/baixar>
-<input type=url name=url placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
-{% if e.fase == 'revisar' %}<p>Confira os dados. Borda laranja = sem certeza.</p><form method=post action=/zip>
+{% if e.fase in ('parado','erro','pronto') or (e.fase == 'revisar' and request.args.get('url')) %}<form method=post action=/baixar>
+<input type=url name=url value="{{request.args.get('url','')}}" placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
+{% if e.fase == 'revisar' %}<form method=post action=/voltar><button>← Voltar / Nova playlist</button></form>
+<p>Confira os dados. Borda laranja = sem certeza.</p><form method=post action=/zip>
 {% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}">
 {% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
 <p><small>No YouTube: {{f.original}}</small></p>
@@ -353,10 +487,43 @@ def baixar():
     if not (host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")):
         estado.update(fase="erro", msg="Isso nao parece um link do YouTube.")
         return redirect("/")
+    global cancelamento
     with trava:
         if estado["fase"] != "baixando":
             estado["fase"] = "baixando"
-            threading.Thread(target=processar, args=(url,), daemon=True).start()
+            cancelamento = threading.Event()
+            threading.Thread(target=processar, args=(url, cancelamento), daemon=True).start()
+    return redirect("/")
+
+
+def tela_inicial():
+    estado.update(fase="parado", msg="", faixas=[], falhas=[], zip="", aviso="")
+
+
+@app.post("/cancelar")
+def cancelar():
+    with trava:
+        ativo = estado["fase"] == "baixando"
+        if ativo:
+            cancelamento.set()
+            tela_inicial()
+    if ativo and Ponte:
+        try:
+            Ponte.cancelar()
+        except Exception as e:
+            print("Falha ao encerrar o yt-dlp:", e)
+    return redirect("/")
+
+
+@app.post("/voltar")
+def voltar():
+    """Botao da tela e botao Voltar do Android. Nao interrompe download."""
+    with trava:
+        saiu = estado["fase"] in ("revisar", "pronto", "erro")
+        if saiu:
+            tela_inicial()
+    if request.args.get("app"):
+        return "voltou" if saiu else "nada"
     return redirect("/")
 
 
@@ -387,6 +554,13 @@ def zipar():
     except Exception as e:
         estado.update(fase="erro", msg=str(e)[:400])
     return redirect("/")
+
+
+def servir(dados, saida):
+    """Chamado pelo FlaskService no Android."""
+    global TRABALHO, SAIDA
+    TRABALHO, SAIDA = Path(dados) / "trabalho", Path(saida)
+    app.run(host="127.0.0.1", port=8000, threaded=True, use_reloader=False)
 
 
 if __name__ == "__main__":
