@@ -110,6 +110,7 @@ object Ponte {
     private fun pedidoAudio(url: String, pasta: String, formato: String, converter: Boolean): YoutubeDLRequest {
         val pedido = pedidoVideo(url)
         pedido.addOption("--no-simulate")
+        pedido.addOption("--concurrent-fragments", "4")   // so tem efeito em formatos fragmentados
         pedido.addOption("-f", formato)
         if (converter) {
             pedido.addOption("-x")

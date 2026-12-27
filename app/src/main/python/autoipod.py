@@ -23,7 +23,7 @@ TRABALHO = BASE / "trabalho"
 SAIDA = Path.home() / "storage" / "downloads"
 if not SAIDA.exists():
     SAIDA = BASE / "saida"
-UA = {"User-Agent": "autoipod/1.0 (uso pessoal; https://musicbrainz.org)"}
+UA = {"User-Agent": "autoipod/1.0 (https://github.com/Fiuito/auto-ipod)"}
 
 app = Flask(__name__)
 estado = {"fase": "parado", "msg": "", "pasta": None, "faixas": [], "nome": "", "falhas": [], "zip": "", "aviso": "", "total": 0, "duracao": ""}
@@ -31,7 +31,8 @@ trava = threading.Lock()
 cancelamento = threading.Event()  # um por download
 trava_ritmo = threading.Lock()
 proximo, penalidade = {}, {}  # controle de ritmo por servico, entre threads
-VERSAO = 4
+VERSAO = 5
+DOWNLOADS_SIMULTANEOS = 3
 
 
 def limpar_nome(s, padrao="Desconhecido"):
@@ -60,6 +61,9 @@ def candidatos(info):
     titulo = limpar_titulo(info.get("title"))
     por = re.split(r"\s*[-–—]\s*by\s+|\s+by\s+", titulo, maxsplit=1, flags=re.I)
     partes = re.split(r"\s+[-–—|]\s+", titulo)
+    if len(partes) >= 3 and parecido(partes[0], canal) >= 0.75:  # "Canal - Artista - Musica"
+        partes = partes[1:]
+        pares.append((partes[1], partes[0]))
     if len(partes) >= 2:
         x, y = partes[0], partes[1]
         inverso = parecido(y, canal) > parecido(x, canal)
@@ -132,7 +136,7 @@ def norm(t):
 
 def confere(titulo, artista, nome, nome_art):
     """(aceita, tem_certeza). Sem artista (busca livre), so ha certeza se os dois aparecem no titulo."""
-    if pedida(titulo):
+    if pedida(titulo) or dica_dvd(titulo):
         titulo, nome = base(titulo), base(nome)
     else:
         nome = sem_extras(nome)
@@ -154,6 +158,12 @@ def reservar(chave, intervalo):
         time.sleep(vez - agora)
 
 
+def dica_dvd(titulo):
+    """Texto de '(DVD Nome do Show)' no fim do titulo, normalizado."""
+    m = re.search(r"[\(\[]([^\)\]]*\bdvd\b[^\)\]]*)[\)\]]", titulo, re.I)
+    return norm(m.group(1)) if m else ""
+
+
 def pedir(url, params, intervalo, chave, log):
     for tentativa in range(3):
         reservar(chave, intervalo)
@@ -163,20 +173,23 @@ def pedir(url, params, intervalo, chave, log):
             return r.json()
         except Exception as e:
             log.append("%s falhou: %s" % (chave, str(e)[:150]))
-            limite = getattr(getattr(e, "response", None), "status_code", None) in (403, 429)
+            codigo = getattr(getattr(e, "response", None), "status_code", None)
+            ocupado = codigo in (403, 429, 503)
             with trava_ritmo:
-                if limite:  # bloqueou por excesso: desacelera o resto da playlist
+                if codigo in (403, 429):  # bloqueou por excesso: desacelera o resto da playlist
                     penalidade[chave] = 3.2
-                espera = (20 if limite else 3) * (tentativa + 1)
+                espera = 1.5 if ocupado else 3 * (tentativa + 1)
                 proximo[chave] = max(proximo.get(chave, 0), time.time() + espera)
+            if ocupado and tentativa >= 1:
+                break
     return {}
 
 
 def buscar_itunes(titulo, artista, duracao, log):
-    quer = pedida(titulo)
+    quer, dica = pedida(titulo), dica_dvd(titulo)
     for pais in ("BR", "US"):
         dados = pedir("https://itunes.apple.com/search",
-                      {"term": " ".join([artista, base(titulo) if quer else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 1.2, "iTunes", log)
+                      {"term": " ".join([artista, base(titulo) if quer or dica else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 1.2, "iTunes", log)
         opcoes = []
         for g in dados.get("results", []):
             aceita, firme = confere(titulo, artista, g.get("trackName"), g.get("artistName"))
@@ -187,11 +200,12 @@ def buscar_itunes(titulo, artista, duracao, log):
             coletanea = bool(COLETANEA.search(album)) or g.get("collectionArtistName") == "Various Artists"
             mesmo_nome = homonimo(album, g.get("artistName"))
             single = bool(re.search(r" - (Single|EP)$", album))
-            versao = bool((tem - quer) & {"live", "remix"}) or bool(re.search(r"\binstrumental\b", "%s %s" % (g.get("trackName"), album), re.I))
+            versao = bool((tem - quer) & {"live", "remix"}) or bool(re.search(r"\binstrumentals?\b", "%s %s" % (g.get("trackName"), album), re.I))
             dif = abs(g["trackTimeMillis"] / 1000 - duracao) if g.get("trackTimeMillis") and duracao else 30
             data = (g.get("releaseDate") or "9999")[:10]
             extra = bool(re.search(r"deluxe|expanded|anniversary|edition", album, re.I))
-            ordem = (coletanea, versao, single, mesmo_nome, dif >= 10, data[:4], extra, data)
+            no_dvd = len(norm(album)) if dica and norm(album) and norm(album) in dica else 0
+            ordem = (-no_dvd, coletanea, versao, single, mesmo_nome, dif >= 10, data[:4], extra, data)
             arte = (g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
             opcoes.append((ordem, {"titulo": sem_extras(g["trackName"]), "artista": g["artistName"],
                                    "album": re.sub(r" - (Single|EP)$", "", album), "ano": data[:4] if data != "9999" else "",
@@ -214,7 +228,7 @@ def numero_da_faixa(release, titulo, log):
 def buscar_mb(titulo, artista, duracao, log):
     aspas = lambda s: '"' + s.replace("\\", " ").replace('"', " ") + '"'
     quer = pedida(titulo)
-    q = "recording:%s AND status:official" % aspas(base(titulo) if quer else titulo)
+    q = "recording:%s AND status:official" % aspas(base(titulo) if quer or dica_dvd(titulo) else titulo)
     if artista:
         q += " AND artist:%s" % aspas(artista)
     dados = pedir("https://musicbrainz.org/ws/2/recording", {"query": q, "fmt": "json", "limit": 100}, 1.1, "MusicBrainz", log)
@@ -234,7 +248,7 @@ def buscar_mb(titulo, artista, duracao, log):
                 continue
             if "live" in quer:
                 secundarios = [x for x in secundarios if x != "Live"]
-            coletanea = bool(secundarios) or bool(COLETANEA.search(album))
+            coletanea = bool(secundarios) or bool(COLETANEA.search(album)) or bool(re.search(r"\binstrumentals?\b", album, re.I))
             data = rel.get("date") or "9999"
             midias = rel.get("media") or []
             faixa = midias[0]["track"][0].get("number", "") if midias and midias[0].get("track") else ""
@@ -376,6 +390,8 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
     f["album"] = f["album"] or "Desconhecido"
     try:
         f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], pasta / (vid + ".jpg"))
+        if not achado and any("falhou" in x for x in log):
+            f["v"] = 0   # tenta identificar de novo na proxima vez
         f["tempo"] = {"audio_s": round(tempo_audio, 1), "busca_s": round(time.time() - inicio, 1)}
         (pasta / (vid + ".json")).write_text(json.dumps(f))
     except Exception as e:
@@ -383,9 +399,63 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
     publicar(cancelado, prontas, i, f)
 
 
+def reaproveitar(salva):
+    """Fichas da v6 marcadas como certas continuam valendo (evita consultar o YouTube de novo)."""
+    if salva.get("v") == VERSAO:
+        return True
+    return salva.get("v") == 4 and salva.get("certo") and "instrumental" not in salva.get("album", "").lower()
+
+
+def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tarefas):
+    """Roda em uma das threads de download; a identificacao segue em outra fila."""
+    if cancelado.is_set():
+        return
+    vid = item["id"]
+    ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
+    if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
+        salva = json.loads(ficha.read_text())
+        if reaproveitar(salva):
+            publicar(cancelado, prontas, i, salva)
+            return
+    marcar(cancelado, msg="Baixando: %s" % (item.get("title") or vid))
+    info, erro, inicio = None, "", time.time()
+    for tentativa in range(3):
+        if cancelado.is_set():
+            return
+        try:
+            if audio.exists():
+                info = obter_video(vid, pasta, False)
+            else:
+                info = baixar_audio(vid, pasta, audio, cancelado)
+            if audio.exists():
+                break
+            info, erro = None, "o arquivo M4A nao foi criado"
+        except Exception as e:
+            erro = str(e)
+        if cancelado.wait(3 * (tentativa + 1)):
+            return
+    if cancelado.is_set():
+        return
+    if not info:
+        falhas.append("%s: %s" % (item.get("title") or vid, erro[:200]))
+        return
+    tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio))
+
+
+def esperar(tarefas, cancelado):
+    """Espera as tarefas; devolve False se o usuario cancelar."""
+    while not all(t.done() for t in tarefas):
+        if cancelado.wait(0.5):
+            return False
+    for t in tarefas:
+        t.result()
+    return not cancelado.is_set()
+
+
 def processar(url, cancelado):
     prontas, falhas, tarefas, comeco = {}, [], [], time.time()
-    pool = ThreadPoolExecutor(max_workers=2)
+    downloads = ThreadPoolExecutor(max_workers=DOWNLOADS_SIMULTANEOS)
+    buscas = ThreadPoolExecutor(max_workers=2)
     try:
         marcar(cancelado, msg="Lendo a playlist...", faixas=[], falhas=falhas, zip="", aviso="", total=0, duracao="")
         penalidade.clear()
@@ -394,50 +464,22 @@ def processar(url, cancelado):
             return
         if Ponte:
             marcar(cancelado, aviso=str(Ponte.aviso()))
-        itens = [e for e in (pl.get("entries") or [pl]) if e and e.get("id")]
+        vistos, itens = set(), []
+        for e in pl.get("entries") or [pl]:  # video repetido na playlist entra uma vez
+            if e and e.get("id") and e["id"] not in vistos:
+                vistos.add(e["id"])
+                itens.append(e)
         if not itens:
             raise RuntimeError("Nenhum video encontrado. A playlist e privada?")
         pasta = TRABALHO / limpar_nome(pl.get("id"))
         pasta.mkdir(parents=True, exist_ok=True)
         marcar(cancelado, pasta=pasta, nome=pl.get("title") or "Playlist", total=len(itens))
-        for i, item in enumerate(itens, 1):
-            if cancelado.is_set():
-                return
-            vid = item["id"]
-            marcar(cancelado, msg="Baixando %d de %d: %s" % (i, len(itens), item.get("title") or vid))
-            ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
-            if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
-                salva = json.loads(ficha.read_text())
-                if salva.get("v") == VERSAO:
-                    publicar(cancelado, prontas, i, salva)
-                    continue
-            info, erro, inicio = None, "", time.time()
-            for tentativa in range(3):
-                try:
-                    if audio.exists():
-                        info = obter_video(vid, pasta, False)
-                    else:
-                        info = baixar_audio(vid, pasta, audio, cancelado)
-                    if audio.exists():
-                        break
-                    info, erro = None, "o arquivo M4A nao foi criado"
-                except Exception as e:
-                    erro = str(e)
-                if cancelado.wait(3 * (tentativa + 1)):
-                    return
-            if cancelado.is_set():
-                return
-            if not info:
-                falhas.append("%s: %s" % (item.get("title") or vid, erro[:200]))
-                continue
-            tarefas.append(pool.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio))
+        baixando = [downloads.submit(baixar_faixa, i, item, len(itens), pasta, cancelado, prontas, falhas, buscas, tarefas)
+                    for i, item in enumerate(itens, 1)]
+        if not esperar(baixando, cancelado):
+            return
         marcar(cancelado, msg="Terminando de buscar capas e dados...")
-        while not all(t.done() for t in tarefas):
-            if cancelado.wait(0.5):
-                return
-        for t in tarefas:
-            t.result()
-        if cancelado.is_set():
+        if not esperar(tarefas, cancelado):
             return
         faixas = [prontas[k] for k in sorted(prontas)]
         try:
@@ -450,7 +492,8 @@ def processar(url, cancelado):
     except Exception as e:
         marcar(cancelado, fase="erro", msg=str(e)[:400])
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        downloads.shutdown(wait=False, cancel_futures=True)
+        buscas.shutdown(wait=False, cancel_futures=True)
 
 
 def progresso():
