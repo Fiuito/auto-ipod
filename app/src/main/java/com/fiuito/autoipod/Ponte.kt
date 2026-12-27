@@ -4,7 +4,9 @@ import android.content.Context
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -82,18 +84,38 @@ object Ponte {
     @JvmStatic
     fun obter(url: String, pasta: String, baixar: Boolean): String {
         iniciar()
+        if (!baixar) {
+            val pedido = pedidoVideo(url)
+            pedido.addOption("--skip-download")
+            return executar(pedido)
+        }
+        return try {
+            // AAC nativo do YouTube: nao precisa extrair nem converter
+            executar(pedidoAudio(url, pasta, "bestaudio[ext=m4a]", converter = false))
+        } catch (e: YoutubeDLException) {
+            if (e.message?.contains("Requested format is not available") != true) throw e
+            executar(pedidoAudio(url, pasta, "bestaudio/best", converter = true))
+        }
+    }
+
+    private fun pedidoVideo(url: String): YoutubeDLRequest {
         val pedido = YoutubeDLRequest(url)
         pedido.addOption("--no-playlist")
         pedido.addOption("--dump-single-json")
-        if (baixar) {
-            pedido.addOption("--no-simulate")
-            pedido.addOption("-f", "bestaudio[ext=m4a]/bestaudio")
+        // sem isto a biblioteca usa --no-cache-dir e o yt-dlp refaz trabalho em cada musica
+        pedido.addOption("--cache-dir", File(contexto.cacheDir, "yt-dlp").absolutePath)
+        return pedido
+    }
+
+    private fun pedidoAudio(url: String, pasta: String, formato: String, converter: Boolean): YoutubeDLRequest {
+        val pedido = pedidoVideo(url)
+        pedido.addOption("--no-simulate")
+        pedido.addOption("-f", formato)
+        if (converter) {
             pedido.addOption("-x")
             pedido.addOption("--audio-format", "m4a")
-            pedido.addOption("-o", "$pasta/%(id)s.%(ext)s")
-        } else {
-            pedido.addOption("--skip-download")
         }
-        return executar(pedido)
+        pedido.addOption("-o", "$pasta/%(id)s.%(ext)s")
+        return pedido
     }
 }

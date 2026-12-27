@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """autoipod: playlist do YouTube -> ZIP de M4A com tags e capas, para iPod/iTunes."""
 import io, json, os, re, shutil, tempfile, threading, time, zipfile
+from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,10 +26,11 @@ if not SAIDA.exists():
 UA = {"User-Agent": "autoipod/1.0 (uso pessoal; https://musicbrainz.org)"}
 
 app = Flask(__name__)
-estado = {"fase": "parado", "msg": "", "pasta": None, "faixas": [], "nome": "", "falhas": [], "zip": "", "aviso": ""}
+estado = {"fase": "parado", "msg": "", "pasta": None, "faixas": [], "nome": "", "falhas": [], "zip": "", "aviso": "", "total": 0, "duracao": ""}
 trava = threading.Lock()
 cancelamento = threading.Event()  # um por download
-ultimo = {}
+trava_ritmo = threading.Lock()
+proximo, penalidade = {}, {}  # controle de ritmo por servico, entre threads
 VERSAO = 4
 
 
@@ -142,20 +144,31 @@ def confere(titulo, artista, nome, nome_art):
     return parecido(titulo, nome) >= 0.9, False
 
 
+def reservar(chave, intervalo):
+    """Espera a vez de chamar o servico; funciona com varias threads."""
+    with trava_ritmo:
+        agora = time.time()
+        vez = max(agora, proximo.get(chave, 0))
+        proximo[chave] = vez + max(intervalo, penalidade.get(chave, 0))
+    if vez > agora:
+        time.sleep(vez - agora)
+
+
 def pedir(url, params, intervalo, chave, log):
     for tentativa in range(3):
-        espera = intervalo - (time.time() - ultimo.get(chave, 0))
-        if espera > 0:
-            time.sleep(espera)
+        reservar(chave, intervalo)
         try:
             r = requests.get(url, params=params, headers=UA, timeout=20)
             r.raise_for_status()
             return r.json()
         except Exception as e:
             log.append("%s falhou: %s" % (chave, str(e)[:150]))
-            time.sleep(3 * (tentativa + 1))
-        finally:
-            ultimo[chave] = time.time()
+            limite = getattr(getattr(e, "response", None), "status_code", None) in (403, 429)
+            with trava_ritmo:
+                if limite:  # bloqueou por excesso: desacelera o resto da playlist
+                    penalidade[chave] = 3.2
+                espera = (20 if limite else 3) * (tentativa + 1)
+                proximo[chave] = max(proximo.get(chave, 0), time.time() + espera)
     return {}
 
 
@@ -163,7 +176,7 @@ def buscar_itunes(titulo, artista, duracao, log):
     quer = pedida(titulo)
     for pais in ("BR", "US"):
         dados = pedir("https://itunes.apple.com/search",
-                      {"term": " ".join([artista, base(titulo) if quer else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 3.1, "iTunes", log)
+                      {"term": " ".join([artista, base(titulo) if quer else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 1.2, "iTunes", log)
         opcoes = []
         for g in dados.get("results", []):
             aceita, firme = confere(titulo, artista, g.get("trackName"), g.get("artistName"))
@@ -335,10 +348,47 @@ def baixar_audio(vid, pasta, audio, cancelado):
         shutil.rmtree(temp, ignore_errors=True)
 
 
-def processar(url, cancelado):
-    faixas, falhas = [], []
+def publicar(cancelado, prontas, i, f):
+    """Mostra a faixa concluida, mantendo a ordem da playlist."""
+    with trava:
+        if not cancelado.is_set():
+            prontas[i] = f
+            estado["faixas"] = [prontas[k] for k in sorted(prontas)]
+
+
+def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
+    """Identifica a musica e baixa a capa. Roda em paralelo com o proximo download."""
+    if cancelado.is_set():
+        return
+    inicio, log = time.time(), []
+    achado, titulo, artista = None, info.get("title") or vid, info.get("uploader") or ""
     try:
-        marcar(cancelado, msg="Lendo a playlist...", faixas=faixas, falhas=falhas, zip="", aviso="")
+        achado, (titulo, artista) = identificar(info, log)
+    except Exception as e:
+        log.append("identificacao falhou: %s" % str(e)[:150])
+    f = {"id": vid, "v": VERSAO, "titulo": titulo, "artista": artista, "album": info.get("album") or "", "faixa": "",
+         "ano": str(info.get("release_year") or ""), "certo": False, "capa": False,
+         "original": info.get("title") or "", "canal": info.get("uploader") or "", "log": log}
+    capas = []
+    if achado:
+        f.update({k: achado[k] for k in ("titulo", "artista", "album", "ano", "faixa", "certo")})
+        capas = achado["capas"]
+    f["album"] = f["album"] or "Desconhecido"
+    try:
+        f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], pasta / (vid + ".jpg"))
+        f["tempo"] = {"audio_s": round(tempo_audio, 1), "busca_s": round(time.time() - inicio, 1)}
+        (pasta / (vid + ".json")).write_text(json.dumps(f))
+    except Exception as e:
+        log.append("capa/ficha falhou: %s" % str(e)[:150])
+    publicar(cancelado, prontas, i, f)
+
+
+def processar(url, cancelado):
+    prontas, falhas, tarefas, comeco = {}, [], [], time.time()
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        marcar(cancelado, msg="Lendo a playlist...", faixas=[], falhas=falhas, zip="", aviso="", total=0, duracao="")
+        penalidade.clear()
         pl = listar_playlist(url)
         if cancelado.is_set():
             return
@@ -349,19 +399,19 @@ def processar(url, cancelado):
             raise RuntimeError("Nenhum video encontrado. A playlist e privada?")
         pasta = TRABALHO / limpar_nome(pl.get("id"))
         pasta.mkdir(parents=True, exist_ok=True)
-        marcar(cancelado, pasta=pasta, nome=pl.get("title") or "Playlist")
+        marcar(cancelado, pasta=pasta, nome=pl.get("title") or "Playlist", total=len(itens))
         for i, item in enumerate(itens, 1):
             if cancelado.is_set():
                 return
             vid = item["id"]
-            marcar(cancelado, msg="Musica %d de %d: %s" % (i, len(itens), item.get("title") or vid))
+            marcar(cancelado, msg="Baixando %d de %d: %s" % (i, len(itens), item.get("title") or vid))
             ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
             if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
                 salva = json.loads(ficha.read_text())
                 if salva.get("v") == VERSAO:
-                    faixas.append(salva)
+                    publicar(cancelado, prontas, i, salva)
                     continue
-            info, erro = None, ""
+            info, erro, inicio = None, "", time.time()
             for tentativa in range(3):
                 try:
                     if audio.exists():
@@ -380,29 +430,34 @@ def processar(url, cancelado):
             if not info:
                 falhas.append("%s: %s" % (item.get("title") or vid, erro[:200]))
                 continue
-            log = []
-            achado, (titulo, artista) = identificar(info, log)
-            if cancelado.is_set():
+            tarefas.append(pool.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio))
+        marcar(cancelado, msg="Terminando de buscar capas e dados...")
+        while not all(t.done() for t in tarefas):
+            if cancelado.wait(0.5):
                 return
-            f = {"id": vid, "v": VERSAO, "titulo": titulo, "artista": artista, "album": info.get("album") or "", "faixa": "",
-                 "ano": str(info.get("release_year") or ""), "certo": False, "capa": False,
-                 "original": info.get("title") or "", "canal": info.get("uploader") or "", "log": log}
-            capas = []
-            if achado:
-                f.update({k: achado[k] for k in ("titulo", "artista", "album", "ano", "faixa", "certo")})
-                capas = achado["capas"]
-            f["album"] = f["album"] or "Desconhecido"
-            f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], pasta / (vid + ".jpg"))
-            ficha.write_text(json.dumps(f))
-            faixas.append(f)
+        for t in tarefas:
+            t.result()
+        if cancelado.is_set():
+            return
+        faixas = [prontas[k] for k in sorted(prontas)]
         try:
             SAIDA.mkdir(parents=True, exist_ok=True)
             (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(faixas, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError as e:
             print("Relatorio nao salvo:", e)
-        marcar(cancelado, fase="revisar", msg="")
+        minutos, segundos = divmod(int(time.time() - comeco), 60)
+        marcar(cancelado, fase="revisar", msg="", duracao="%d min %02d s" % (minutos, segundos))
     except Exception as e:
         marcar(cancelado, fase="erro", msg=str(e)[:400])
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def progresso():
+    """Lido pelo FlaskService para atualizar a notificacao."""
+    with trava:
+        return json.dumps({"fase": estado["fase"], "msg": estado["msg"], "total": estado["total"],
+                           "feitas": len(estado["faixas"]) + len(estado["falhas"])})
 
 
 def gerar_zip(pasta, nome, faixas):
@@ -444,10 +499,13 @@ PAGINA = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
 {% if e.fase == 'baixando' %}<meta http-equiv=refresh content=3>{% endif %}<title>autoipod</title>
 <style>body{font-family:sans-serif;margin:16px;max-width:600px}input,button{font-size:16px;padding:8px;box-sizing:border-box}
 input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px solid #aaa;border-radius:8px;padding:8px;margin:10px 0}
-.d{border-color:#d80;border-width:3px}img{width:90px}</style>
+.d{border-color:#d80;border-width:3px}img{width:90px}.p{display:flex;gap:8px;margin:6px 0}.p img{width:48px;height:48px}</style>
 <h1>autoipod</h1>
 {% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Baixando em segundo plano...</p>
-<form method=post action=/cancelar><button>Cancelar download</button></form>{% endif %}
+<form method=post action=/cancelar><button>Cancelar download</button></form>
+{% if e.faixas %}<p>Concluídas: {{e.faixas|length}} de {{e.total}}</p>
+{% for f in e.faixas|reverse %}<div class=p>{% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
+<span><b>{{f.titulo}}</b><br>{{f.artista}} · {{f.album}}</span></div>{% endfor %}{% endif %}{% endif %}
 {% if e.aviso %}<p><small>{{e.aviso}}</small></p>{% endif %}
 {% if e.fase == 'erro' %}<p><b>Erro:</b> {{e.msg}}</p>{% endif %}
 {% if e.fase == 'pronto' %}<p><b>Pronto!</b> Salvo em: {{e.zip}}</p>{% endif %}
@@ -455,7 +513,7 @@ input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px so
 {% if e.fase in ('parado','erro','pronto') or (e.fase == 'revisar' and request.args.get('url')) %}<form method=post action=/baixar>
 <input type=url name=url value="{{request.args.get('url','')}}" placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
 {% if e.fase == 'revisar' %}<form method=post action=/voltar><button>← Voltar / Nova playlist</button></form>
-<p>Confira os dados. Borda laranja = sem certeza.</p><form method=post action=/zip>
+<p>Confira os dados. Borda laranja = sem certeza.</p>{% if e.duracao %}<p><small>Concluído em {{e.duracao}}</small></p>{% endif %}<form method=post action=/zip>
 {% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}">
 {% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
 <p><small>No YouTube: {{f.original}}</small></p>
@@ -534,7 +592,7 @@ def capa(vid):
     arq = estado["pasta"] / (vid + ".jpg")
     if not arq.exists():
         abort(404)
-    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg"}
+    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "max-age=3600"}
 
 
 @app.post("/zip")
