@@ -1,7 +1,9 @@
 package com.fiuito.autoipod
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
+import androidx.documentfile.provider.DocumentFile
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
@@ -63,6 +65,27 @@ object Ponte {
 
     @JvmStatic
     fun aviso(): String = aviso
+
+    /** Copia o ZIP para a pasta escolhida pelo usuario (Storage Access Framework). */
+    @JvmStatic
+    fun salvarNaPasta(caminho: String, uri: String): String {
+        prepararThread()
+        val origem = File(caminho)
+        val pasta = DocumentFile.fromTreeUri(contexto, Uri.parse(uri))
+        check(pasta != null && pasta.canWrite()) { "sem acesso à pasta" }
+        val antigo = pasta.findFile(origem.name)
+        // grava primeiro e so depois apaga o ZIP anterior de mesmo nome
+        val novo = checkNotNull(pasta.createFile("application/zip", origem.name)) { "não foi possível criar o arquivo" }
+        try {
+            checkNotNull(contexto.contentResolver.openOutputStream(novo.uri)) { "não foi possível gravar" }
+                .use { saida -> origem.inputStream().use { it.copyTo(saida) } }
+        } catch (t: Throwable) {
+            novo.delete()
+            throw t
+        }
+        if (antigo != null && antigo.delete()) novo.renameTo(origem.name)
+        return novo.name ?: origem.name
+    }
 
     /** Encerra os processos do yt-dlp em andamento. */
     @JvmStatic

@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, abort, redirect, render_template_string, request
+from flask import Flask, abort, redirect, render_template_string, request, send_file
 from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image
 
@@ -32,7 +32,38 @@ cancelamento = threading.Event()  # um por download
 trava_ritmo = threading.Lock()
 proximo, penalidade = {}, {}  # controle de ritmo por servico, entre threads
 VERSAO = 5
-DOWNLOADS_SIMULTANEOS = 3
+ESTRUTURAS = {"artista_album": "Artista/Álbum/01 - Título.m4a", "artista": "Artista/01 - Título.m4a",
+              "tudo_junto": "01 - Artista - Título.m4a"}
+PADRAO = {"simultaneos": 3, "estrutura": "artista_album", "relatorio": True, "uri": "", "pasta_nome": ""}
+
+
+def arquivo_config():
+    return TRABALHO.parent / "config.json"
+
+
+def ler_config():
+    cfg = dict(PADRAO)
+    try:
+        salvo = json.loads(arquivo_config().read_text(encoding="utf-8"))
+        cfg.update({k: salvo[k] for k in PADRAO if k in salvo})
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        cfg["simultaneos"] = min(5, max(2, int(cfg["simultaneos"])))
+    except (ValueError, TypeError):
+        cfg["simultaneos"] = 3
+    if cfg["estrutura"] not in ESTRUTURAS:
+        cfg["estrutura"] = "artista_album"
+    return cfg
+
+
+def salvar_config(**mudancas):
+    cfg = {**ler_config(), **mudancas}
+    destino = arquivo_config()
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    temp = destino.with_suffix(".tmp")
+    temp.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    os.replace(temp, destino)
 
 
 def limpar_nome(s, padrao="Desconhecido"):
@@ -454,7 +485,8 @@ def esperar(tarefas, cancelado):
 
 def processar(url, cancelado):
     prontas, falhas, tarefas, comeco = {}, [], [], time.time()
-    downloads = ThreadPoolExecutor(max_workers=DOWNLOADS_SIMULTANEOS)
+    cfg = ler_config()
+    downloads = ThreadPoolExecutor(max_workers=cfg["simultaneos"])
     buscas = ThreadPoolExecutor(max_workers=2)
     try:
         marcar(cancelado, msg="Lendo a playlist...", faixas=[], falhas=falhas, zip="", aviso="", total=0, duracao="")
@@ -482,11 +514,12 @@ def processar(url, cancelado):
         if not esperar(tarefas, cancelado):
             return
         faixas = [prontas[k] for k in sorted(prontas)]
-        try:
-            SAIDA.mkdir(parents=True, exist_ok=True)
-            (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(faixas, ensure_ascii=False, indent=1), encoding="utf-8")
-        except OSError as e:
-            print("Relatorio nao salvo:", e)
+        if cfg["relatorio"]:
+            try:
+                SAIDA.mkdir(parents=True, exist_ok=True)
+                (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(faixas, ensure_ascii=False, indent=1), encoding="utf-8")
+            except OSError as e:
+                print("Relatorio nao salvo:", e)
         minutos, segundos = divmod(int(time.time() - comeco), 60)
         marcar(cancelado, fase="revisar", msg="", duracao="%d min %02d s" % (minutos, segundos))
     except Exception as e:
@@ -503,11 +536,26 @@ def progresso():
                            "feitas": len(estado["faixas"]) + len(estado["falhas"])})
 
 
-def gerar_zip(pasta, nome, faixas):
-    SAIDA.mkdir(parents=True, exist_ok=True)
-    destino, n = SAIDA / ("autoipod - %s.zip" % limpar_nome(nome)), 2
+def destino_livre(pasta, nome):
+    pasta.mkdir(parents=True, exist_ok=True)
+    destino, n = pasta / (nome + ".zip"), 2
     while destino.exists() and not os.access(destino, os.W_OK):  # arquivo de uma instalacao anterior
-        destino, n = SAIDA / ("autoipod - %s (%d).zip" % (limpar_nome(nome), n)), n + 1
+        destino, n = pasta / ("%s (%d).zip" % (nome, n)), n + 1
+    return destino
+
+
+def caminho_no_zip(f, num, estrutura):
+    artista, titulo = limpar_nome(f["artista"]), limpar_nome(f["titulo"])
+    prefixo = "%02d - " % num if num else ""
+    if estrutura == "tudo_junto":
+        return "%s%s - %s" % (prefixo, artista, titulo)
+    if estrutura == "artista":
+        return "%s/%s%s" % (artista, prefixo, titulo)
+    return "%s/%s/%s%s" % (artista, limpar_nome(f["album"]), prefixo, titulo)
+
+
+def gerar_zip(pasta, nome, faixas, estrutura="artista_album", saida=None):
+    destino = destino_livre(saida or SAIDA, "autoipod - %s" % limpar_nome(nome))
     usados, lista = set(), ["#EXTM3U"]
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_STORED) as z:
         for f in faixas:
@@ -525,8 +573,7 @@ def gerar_zip(pasta, nome, faixas):
             if capa.exists():
                 m["covr"] = [MP4Cover(capa.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
             m.save()
-            base = "%s/%s/%s%s" % (limpar_nome(f["artista"]), limpar_nome(f["album"]),
-                                   "%02d - " % num if num else "", limpar_nome(f["titulo"]))
+            base = caminho_no_zip(f, num, estrutura)
             caminho, n = base + ".m4a", 2
             while caminho.lower() in usados:
                 caminho, n = "%s (%d).m4a" % (base, n), n + 1
@@ -537,12 +584,29 @@ def gerar_zip(pasta, nome, faixas):
     return destino
 
 
+def exportar(pasta, nome, faixas):
+    """Gera o ZIP e entrega na pasta escolhida. Devolve (onde ficou, aviso)."""
+    cfg = ler_config()
+    if not (Ponte and cfg["uri"]):
+        return str(gerar_zip(pasta, nome, faixas, cfg["estrutura"])), ""
+    temp = gerar_zip(pasta, nome, faixas, cfg["estrutura"], TRABALHO.parent / "zip-temp")
+    try:
+        final = str(Ponte.salvarNaPasta(str(temp), cfg["uri"]))
+        temp.unlink()
+        return "%s/%s" % (cfg["pasta_nome"], final), ""
+    except Exception as e:
+        reserva = destino_livre(SAIDA, temp.stem)
+        shutil.move(str(temp), str(reserva))
+        return str(reserva), "Não consegui gravar na pasta escolhida (%s); o ZIP foi para Download." % str(e)[:150]
+
+
 PAGINA = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 {% if e.fase == 'baixando' %}<meta http-equiv=refresh content=3>{% endif %}<title>autoipod</title>
 <style>body{font-family:sans-serif;margin:16px;max-width:600px}input,button{font-size:16px;padding:8px;box-sizing:border-box}
 input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px solid #aaa;border-radius:8px;padding:8px;margin:10px 0}
-.d{border-color:#d80;border-width:3px}img{width:90px}.p{display:flex;gap:8px;margin:6px 0}.p img{width:48px;height:48px}</style>
+.d{border-color:#d80;border-width:3px}img{width:90px}.p{display:flex;gap:8px;margin:6px 0}.p img{width:48px;height:48px}select,input[type=number]{font-size:16px;padding:8px}
+a.b{display:block;border:1px solid #888;border-radius:6px;padding:8px;text-align:center;margin:6px 0;color:inherit;text-decoration:none}</style>
 <h1>autoipod</h1>
 {% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Baixando em segundo plano...</p>
 <form method=post action=/cancelar><button>Cancelar download</button></form>
@@ -553,6 +617,7 @@ input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px so
 {% if e.fase == 'erro' %}<p><b>Erro:</b> {{e.msg}}</p>{% endif %}
 {% if e.fase == 'pronto' %}<p><b>Pronto!</b> Salvo em: {{e.zip}}</p>{% endif %}
 {% if e.falhas %}<p><b>Não baixaram:</b></p><ul>{% for x in e.falhas %}<li>{{x}}</li>{% endfor %}</ul>{% endif %}
+{% if e.fase in ('parado','erro','pronto') %}<a class=b href=/config>⚙️ Configurações</a>{% endif %}
 {% if e.fase in ('parado','erro','pronto') or (e.fase == 'revisar' and request.args.get('url')) %}<form method=post action=/baixar>
 <input type=url name=url value="{{request.args.get('url','')}}" placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
 {% if e.fase == 'revisar' %}<form method=post action=/voltar><button>← Voltar / Nova playlist</button></form>
@@ -560,10 +625,33 @@ input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px so
 {% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}">
 {% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
 <p><small>No YouTube: {{f.original}}</small></p>
+<audio controls preload="none" src="/audio/{{f.id}}" style="width:100%;margin:6px 0"></audio>
 <label><input type=checkbox name="usar{{loop.index0}}" checked> incluir</label>
 {% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('faixa','Nº da faixa'),('ano','Ano')] %}
 <div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f[k]}}"></div>{% endfor %}
-</div>{% endfor %}<button>Gerar ZIP</button></form>{% endif %}
+</div>{% endfor %}<button>Gerar ZIP</button></form>
+<script>document.addEventListener('play',function(ev){document.querySelectorAll('audio').forEach(function(a){if(a!==ev.target)a.pause()})},true)</script>{% endif %}
+</html>"""
+
+
+PAGINA_CONFIG = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>Configurações</title>
+<style>body{font-family:sans-serif;margin:16px;max-width:600px}button,select,a.b{font-size:16px;padding:8px;box-sizing:border-box}
+button,select,a.b{width:100%;margin:4px 0}a.b{display:block;border:1px solid #888;border-radius:6px;text-align:center;color:inherit;text-decoration:none}
+label{display:block;margin-top:16px}</style>
+<a class=b href=/>← Voltar</a><h1>⚙️ Configurações</h1>
+<h3>Local de salvamento</h3>
+<p><b>{{c.pasta_nome if c.uri else saida}}</b></p>
+{% if android %}<a class=b href="autoipod://escolher-pasta">Escolher pasta no Android</a>
+{% if c.uri %}<form method=post action=/pasta><button>Usar a pasta Download</button></form>{% endif %}
+<p><small>O Android não permite escolher a própria Download nem a raiz do armazenamento: use uma subpasta.</small></p>{% endif %}
+<form method=post action=/config>
+<label>Downloads simultâneos<select name=simultaneos>
+{% for n in range(2,6) %}<option value="{{n}}" {{'selected' if n == c.simultaneos}}>{{n}}</option>{% endfor %}</select></label>
+<label>Organização das pastas no ZIP<select name=estrutura>
+{% for k,v in estruturas.items() %}<option value="{{k}}" {{'selected' if k == c.estrutura}}>{{v}}</option>{% endfor %}</select></label>
+<label><input type=checkbox name=relatorio {{'checked' if c.relatorio}}> Salvar relatório de tempo</label>
+<button>Salvar</button></form>
 </html>"""
 
 
@@ -638,6 +726,39 @@ def capa(vid):
     return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "max-age=3600"}
 
 
+@app.get("/audio/<vid>")
+def audio(vid):
+    if not re.fullmatch(r"[\w-]+", vid) or not estado["pasta"]:
+        abort(404)
+    arq = estado["pasta"] / (vid + ".m4a")
+    if not arq.exists():
+        abort(404)
+    return send_file(arq, mimetype="audio/mp4", conditional=True)
+
+
+@app.get("/config")
+def config():
+    return render_template_string(PAGINA_CONFIG, c=ler_config(), estruturas=ESTRUTURAS,
+                                  android=Ponte is not None, saida=str(SAIDA))
+
+
+@app.post("/config")
+def gravar_config():
+    salvar_config(simultaneos=request.form.get("simultaneos", 3), estrutura=request.form.get("estrutura", ""),
+                  relatorio="relatorio" in request.form)
+    return redirect("/")
+
+
+@app.post("/pasta")
+def pasta_saida():
+    """Recebe a pasta escolhida no seletor do Android; sem dados, volta para Download."""
+    uri = request.form.get("uri", "")
+    if uri and not uri.startswith("content://"):
+        abort(400)
+    salvar_config(uri=uri, pasta_nome=request.form.get("nome", "") if uri else "")
+    return redirect("/config")
+
+
 @app.post("/zip")
 def zipar():
     if estado["fase"] != "revisar":
@@ -650,8 +771,8 @@ def zipar():
         if "usar%d" % i in request.form:
             escolhidas.append(f)
     try:
-        destino = gerar_zip(estado["pasta"], estado["nome"], escolhidas)
-        estado.update(fase="pronto", zip=str(destino))
+        onde, aviso = exportar(estado["pasta"], estado["nome"], escolhidas)
+        estado.update(fase="pronto", zip=onde, aviso=aviso)
     except Exception as e:
         estado.update(fase="erro", msg=str(e)[:400])
     return redirect("/")

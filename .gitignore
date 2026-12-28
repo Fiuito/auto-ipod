@@ -6,5 +6,7 @@ __pycache__/
 # musicas baixadas nunca vao para o repositorio
 trabalho/
 saida/
+config.json
+zip-temp/
 *.m4a
 *.zip

@@ -6,17 +6,21 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import kotlin.concurrent.thread
 
 private const val SERVIDOR = "http://127.0.0.1:8000/"
@@ -26,13 +30,26 @@ class MainActivity : ComponentActivity() {
     private var no_ar = false
     private var link: String? = null
 
+    private val seletorDePasta = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) guardarPasta(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         val splash = installSplashScreen()
         super.onCreate(savedInstanceState)
         splash.setKeepOnScreenCondition { !no_ar }
 
         web = WebView(this)
-        web.webViewClient = WebViewClient()
+        web.settings.javaScriptEnabled = true   // so paginas do proprio app (um player por vez)
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.url.scheme != "autoipod") return false
+                if (request.url.host == "escolher-pasta" && view.url?.startsWith(SERVIDOR) == true) {
+                    seletorDePasta.launch(null)
+                }
+                return true
+            }
+        }
         setContentView(web)
         // nao deixa a pagina ficar embaixo das barras do sistema nem do teclado
         ViewCompat.setOnApplyWindowInsetsListener(web.parent as android.view.View) { v, insets ->
@@ -58,10 +75,44 @@ class MainActivity : ComponentActivity() {
         if (no_ar) abrir()
     }
 
+    override fun onStop() {
+        super.onStop()
+        web.evaluateJavascript("document.querySelectorAll('audio').forEach(function(a){a.pause()})", null)
+    }
+
+    private fun guardarPasta(uri: Uri) {
+        contentResolver.takePersistableUriPermission(
+            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        // "primary:Music/iPod" -> caminho legivel
+        val id = DocumentsContract.getTreeDocumentId(uri)
+        val nome = if (id.startsWith("primary:")) "/storage/emulated/0/" + id.removePrefix("primary:") else id
+        val corpo = "uri=" + URLEncoder.encode(uri.toString(), "UTF-8") + "&nome=" + URLEncoder.encode(nome, "UTF-8")
+        thread {
+            try {
+                val c = URL("${SERVIDOR}pasta").openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.instanceFollowRedirects = false
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                c.outputStream.use { it.write(corpo.toByteArray()) }
+                c.responseCode
+                c.disconnect()
+                runOnUiThread { web.loadUrl("${SERVIDOR}config") }
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this, "Não foi possível guardar a pasta.", Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
     /** Volta a tela inicial; se ja estiver nela (ou baixando), minimiza o app. */
     private fun voltar() {
         if (!no_ar) {
             moveTaskToBack(true)
+            return
+        }
+        if (web.url?.startsWith("${SERVIDOR}config") == true) {
+            web.loadUrl(SERVIDOR)
             return
         }
         thread {
