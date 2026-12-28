@@ -28,6 +28,12 @@ jobs:
         with:
           path: ~/.android/debug.keystore
           key: chave-debug-v1
+      # o yt-dlp da biblioteca e antigo: este arquivo (mesmo nome do recurso) o substitui no APK
+      - name: Embutir o yt-dlp mais recente
+        run: |
+          mkdir -p app/src/main/res/raw
+          curl -fL --retry 3 -o app/src/main/res/raw/ytdlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+          echo "yt-dlp embutido: $(python -I app/src/main/res/raw/ytdlp --version)"
       - run: gradle assembleDebug --stacktrace
       - uses: actions/upload-artifact@v6
         with:

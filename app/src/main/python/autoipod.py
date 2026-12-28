@@ -353,7 +353,17 @@ def opcoes_ydl(**extra):
 
 def ler_json(saida):
     """A ultima linha que comeca com { e o JSON; avisos podem vir antes."""
-    return json.loads([x for x in str(saida).splitlines() if x.startswith("{")][-1])
+    linhas = [x for x in str(saida).splitlines() if x.startswith("{")]
+    if not linhas:
+        raise RuntimeError("o yt-dlp nao devolveu dados (video indisponivel?)")
+    return json.loads(linhas[-1])
+
+
+def resumo_erro(e):
+    """Mostra as linhas de ERRO, e nao o primeiro aviso da saida."""
+    texto = str(e).strip()
+    erros = " ".join(x for x in texto.splitlines() if x.startswith("ERROR"))
+    return erros[:400] or texto[-400:]
 
 
 def listar_playlist(url):
@@ -462,13 +472,13 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
                 break
             info, erro = None, "o arquivo M4A nao foi criado"
         except Exception as e:
-            erro = str(e)
+            erro = resumo_erro(e)
         if cancelado.wait(3 * (tentativa + 1)):
             return
     if cancelado.is_set():
         return
     if not info:
-        falhas.append("%s: %s" % (item.get("title") or vid, erro[:200]))
+        falhas.append("%s: %s" % (item.get("title") or vid, erro))
         return
     tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio))
 
@@ -523,7 +533,7 @@ def processar(url, cancelado):
         minutos, segundos = divmod(int(time.time() - comeco), 60)
         marcar(cancelado, fase="revisar", msg="", duracao="%d min %02d s" % (minutos, segundos))
     except Exception as e:
-        marcar(cancelado, fase="erro", msg=str(e)[:400])
+        marcar(cancelado, fase="erro", msg=resumo_erro(e))
     finally:
         downloads.shutdown(wait=False, cancel_futures=True)
         buscas.shutdown(wait=False, cancel_futures=True)

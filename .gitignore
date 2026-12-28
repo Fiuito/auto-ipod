@@ -8,5 +8,6 @@ trabalho/
 saida/
 config.json
 zip-temp/
+app/src/main/res/raw/
 *.m4a
 *.zip

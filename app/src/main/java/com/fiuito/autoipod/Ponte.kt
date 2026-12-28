@@ -9,6 +9,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -37,20 +39,66 @@ object Ponte {
     private fun iniciar() {
         prepararThread()
         if (pronto) return
+        descartarYtdlpAntigo()
         YoutubeDL.getInstance().init(contexto)
         FFmpeg.getInstance().init(contexto)
         pronto = true
     }
 
+    private fun arquivoYtdlp() = File(contexto.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+
+    /**
+     * A biblioteca so copia o yt-dlp do APK se ainda nao houver um no aparelho. Depois de instalar
+     * um APK novo, apaga a copia antiga (e a versao anotada) para valer a que veio nele.
+     */
+    private fun descartarYtdlpAntigo() {
+        val instalado = contexto.packageManager.getPackageInfo(contexto.packageName, 0).lastUpdateTime
+        val prefs = contexto.getSharedPreferences("autoipod", Context.MODE_PRIVATE)
+        if (prefs.getLong("ytdlpDoApk", 0L) == instalado) return
+        arquivoYtdlp().delete()
+        contexto.getSharedPreferences("youtubedl-android", Context.MODE_PRIVATE).edit()
+            .remove("dlpVersion").remove("dlpVersionName").commit()
+        prefs.edit().putLong("ytdlpDoApk", instalado).apply()
+    }
+
+    /** Ultimo recurso: baixa direto da pagina de releases, sem a API do GitHub (que tem limite por IP). */
+    private fun baixarYtdlpDireto() {
+        val temp = File(contexto.cacheDir, "yt-dlp.novo")
+        val conexao = URL("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp")
+            .openConnection() as HttpURLConnection
+        try {
+            conexao.connectTimeout = 10000
+            conexao.readTimeout = 20000
+            check(conexao.responseCode == 200) { "HTTP ${conexao.responseCode}" }
+            conexao.inputStream.use { entrada -> temp.outputStream().use { entrada.copyTo(it) } }
+            val inicio = temp.inputStream().use { byteArrayOf(it.read().toByte(), it.read().toByte()) }
+            check(temp.length() > 1_000_000 && String(inicio) == "#!") { "arquivo incompleto" }
+            temp.copyTo(arquivoYtdlp(), overwrite = true)
+        } finally {
+            temp.delete()
+            conexao.disconnect()
+        }
+    }
+
     /** O yt-dlp embutido envelhece rapido: atualiza a cada nova playlist. */
     private fun atualizar() {
-        aviso = try {
-            YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.STABLE)
-            ""
-        } catch (t: Throwable) {   // inclui Error, como ExceptionInInitializerError
-            Log.w("autoipod", "Nao atualizou o yt-dlp", t)
-            "Não foi possível atualizar o yt-dlp; usando a versão do APK. (${t.javaClass.simpleName}: ${t.message})"
+        val tentativas = listOf<Pair<String, () -> Unit>>(
+            "STABLE" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.STABLE); Unit },
+            "NIGHTLY" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.NIGHTLY); Unit },
+            "download direto" to { baixarYtdlpDireto() }
+        )
+        var motivo = ""
+        for ((nome, tentar) in tentativas) {
+            try {
+                tentar()
+                aviso = ""
+                return
+            } catch (t: Throwable) {   // inclui Error, como ExceptionInInitializerError
+                Log.w("autoipod", "Nao atualizou o yt-dlp ($nome)", t)
+                motivo = "${t.javaClass.simpleName}: ${t.cause?.message ?: t.message}"
+            }
         }
+        aviso = "Não foi possível atualizar o yt-dlp; usando a versão do APK. ($motivo)"
     }
 
     private fun executar(pedido: YoutubeDLRequest): String {
@@ -100,6 +148,8 @@ object Ponte {
         atualizar()
         val pedido = YoutubeDLRequest(url)
         pedido.addOption("--flat-playlist")
+        pedido.addOption("--no-warnings")
+        pedido.addOption("--ignore-errors")
         pedido.addOption("--dump-single-json")
         return executar(pedido)
     }
@@ -124,6 +174,8 @@ object Ponte {
     private fun pedidoVideo(url: String): YoutubeDLRequest {
         val pedido = YoutubeDLRequest(url)
         pedido.addOption("--no-playlist")
+        pedido.addOption("--no-warnings")
+        pedido.addOption("--ignore-errors")
         pedido.addOption("--dump-single-json")
         // sem isto a biblioteca usa --no-cache-dir e o yt-dlp refaz trabalho em cada musica
         pedido.addOption("--cache-dir", File(contexto.cacheDir, "yt-dlp").absolutePath)
