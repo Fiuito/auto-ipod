@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -30,8 +32,16 @@ class MainActivity : ComponentActivity() {
     private var no_ar = false
     private var link: String? = null
 
+    private var pedidoDeArquivo: ValueCallback<Array<Uri>>? = null
+
     private val seletorDePasta = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) guardarPasta(uri)
+    }
+
+    private val seletorDeImagem = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val callback = pedidoDeArquivo
+        pedidoDeArquivo = null
+        callback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,11 +53,42 @@ class MainActivity : ComponentActivity() {
         web.settings.javaScriptEnabled = true   // so paginas do proprio app (um player por vez)
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                if (request.url.scheme != "autoipod") return false
-                if (request.url.host == "escolher-pasta" && view.url?.startsWith(SERVIDOR) == true) {
-                    seletorDePasta.launch(null)
+                val url = request.url
+                if (url.scheme == "autoipod") {
+                    if (url.host == "escolher-pasta" && view.url?.startsWith(SERVIDOR) == true) {
+                        seletorDePasta.launch(null)
+                    }
+                    return true
+                }
+                if (url.scheme == "http" || url.scheme == "https") {
+                    if (url.host == "127.0.0.1" && url.port == 8000) return false
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, url))
+                    } catch (e: Exception) {
+                        Toast.makeText(this@MainActivity, "Não foi possível abrir o link externo.", Toast.LENGTH_SHORT).show()
+                    }
+                    return true
                 }
                 return true
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                pedidoDeArquivo?.onReceiveValue(null)
+                pedidoDeArquivo = filePathCallback
+                return try {
+                    seletorDeImagem.launch("image/*")
+                    true
+                } catch (e: Exception) {
+                    pedidoDeArquivo?.onReceiveValue(null)
+                    pedidoDeArquivo = null
+                    Toast.makeText(this@MainActivity, "Não foi possível abrir a galeria.", Toast.LENGTH_SHORT).show()
+                    true
+                }
             }
         }
         setContentView(web)
@@ -78,6 +119,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         web.evaluateJavascript("document.querySelectorAll('audio').forEach(function(a){a.pause()})", null)
+    }
+
+    override fun onDestroy() {
+        pedidoDeArquivo?.onReceiveValue(null)
+        pedidoDeArquivo = null
+        super.onDestroy()
     }
 
     private fun guardarPasta(uri: Uri) {

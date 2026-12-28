@@ -7,9 +7,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, abort, redirect, render_template_string, request, send_file
+from flask import Flask, abort, jsonify, redirect, render_template_string, request, send_file
 from mutagen.mp4 import MP4, MP4Cover
-from PIL import Image
+from PIL import Image, ImageOps
 
 try:  # dentro do APK (Chaquopy) o download e feito pelo youtubedl-android
     from java import jclass
@@ -35,6 +35,7 @@ VERSAO = 5
 ESTRUTURAS = {"artista_album": "Artista/Álbum/01 - Título.m4a", "artista": "Artista/01 - Título.m4a",
               "tudo_junto": "01 - Artista - Título.m4a"}
 PADRAO = {"simultaneos": 3, "estrutura": "artista_album", "relatorio": True, "uri": "", "pasta_nome": ""}
+TAMANHO_MAX_CAPA = 15 * 1024 * 1024  # limite para uploads manuais de capa
 
 
 def arquivo_config():
@@ -64,6 +65,64 @@ def salvar_config(**mudancas):
     temp = destino.with_suffix(".tmp")
     temp.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     os.replace(temp, destino)
+
+
+def pasta_capas_salvas():
+    return TRABALHO.parent / "capas_salvas"
+
+
+def arquivo_capa_salva(artista, album):
+    """Caminho da capa personalizada em capas_salvas/, ou None se faltar dados ou for Desconhecido."""
+    art, alb = norm(artista), norm(album)
+    if not art or not alb or alb == "desconhecido":
+        return None
+    return pasta_capas_salvas() / ("%s_%s.jpg" % (art, alb))
+
+
+def copiar_atomico(origem, destino):
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_nome = tempfile.mkstemp(prefix="capa-", suffix=".tmp", dir=str(destino.parent))
+    try:
+        with os.fdopen(fd, "wb") as saida, open(origem, "rb") as entrada:
+            shutil.copyfileobj(entrada, saida)
+        os.replace(tmp_nome, destino)
+    except Exception:
+        try:
+            os.unlink(tmp_nome)
+        except OSError:
+            pass
+        raise
+
+
+def aplicar_capa_salva(artista, album, destino):
+    """Usa a capa personalizada de capas_salvas/ se existir para este artista + album."""
+    origem = arquivo_capa_salva(artista, album)
+    if not origem or not origem.exists():
+        return False
+    try:
+        salvar_jpeg(origem.read_bytes(), destino)
+        return True
+    except Exception:
+        return False
+
+
+def salvar_capa_pessoal(origem_jpeg, artista, album):
+    """Salva uma copia da capa manual em capas_salvas/<norm(artista)>_<norm(album)>.jpg."""
+    destino = arquivo_capa_salva(artista, album)
+    if not destino:
+        return None
+    copiar_atomico(origem_jpeg, destino)
+    return destino
+
+
+def url_capa_permitida(url):
+    p = urlparse(url or "")
+    host = (p.hostname or "").lower()
+    if p.scheme not in ("http", "https") or not host:
+        return False
+    return (host == "coverartarchive.org" or host == "archive.org" or host.endswith(".archive.org")
+            or host.endswith(".mzstatic.com") or host.endswith(".ytimg.com"))
 
 
 def limpar_nome(s, padrao="Desconhecido"):
@@ -328,11 +387,24 @@ def identificar(info, log):
 
 
 def salvar_jpeg(dados, destino):
-    img = Image.open(io.BytesIO(dados)).convert("RGB")
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(dados))).convert("RGB")
     lado = min(img.size)
-    x, y = (img.width - lado) // 2, (img.height - lado) // 2
-    img = img.crop((x, y, x + lado, y + lado)).resize((500, 500))
-    img.save(destino, "JPEG", quality=90, progressive=False)
+    if img.width != img.height or lado != 500:
+        x, y = (img.width - lado) // 2, (img.height - lado) // 2
+        img = img.crop((x, y, x + lado, y + lado)).resize((500, 500))
+    fd, tmp_nome = tempfile.mkstemp(prefix="capa-", suffix=".tmp", dir=str(destino.parent))
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            img.save(fp, "JPEG", quality=90, progressive=False)
+        os.replace(tmp_nome, destino)
+    except Exception:
+        try:
+            os.unlink(tmp_nome)
+        except OSError:
+            pass
+        raise
 
 
 def baixar_capa(urls, destino):
@@ -345,6 +417,93 @@ def baixar_capa(urls, destino):
         except Exception:
             continue
     return False
+
+
+def capa_existe(url):
+    try:
+        r = requests.head(url, headers=UA, allow_redirects=False, timeout=5)
+        return r.status_code in (200, 301, 302, 303, 307, 405)
+    except Exception:
+        return False
+
+
+def buscar_capas_opcoes(album, artista, limite=6):
+    """Retorna ate `limite` opcoes de capa: capas_salvas/ -> iTunes (album) -> MusicBrainz/CAA."""
+    album, artista = (album or "").strip(), (artista or "").strip()
+    album_busca = "" if album.lower() == "desconhecido" else album
+    opcoes, vistos, log = [], set(), []
+
+    def adicionar(url, fonte, alb="", art="", local=""):
+        if not url or url in vistos or len(opcoes) >= limite:
+            return
+        vistos.add(url)
+        item = {"url": url, "fonte": fonte, "album": alb, "artista": art}
+        if local:
+            item["local"] = local
+        opcoes.append(item)
+
+    salva = arquivo_capa_salva(artista, album)
+    if salva and salva.exists():
+        chave = salva.stem
+        adicionar("/capa_salva/%s?t=%d" % (chave, int(salva.stat().st_mtime)),
+                  "Salva por você", album, artista, local=chave)
+
+    termo = " ".join(x for x in (artista, album_busca) if x).strip()
+    if not termo or len(opcoes) >= limite:
+        return opcoes[:limite]
+
+    for pais in ("BR", "US"):
+        if len(opcoes) >= limite:
+            break
+        dados = pedir("https://itunes.apple.com/search",
+                      {"term": termo, "entity": "album", "limit": 15, "country": pais},
+                      1.2, "iTunes", log)
+        candidatos_itunes = []
+        for g in dados.get("results", []):
+            arte = (g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+            if not arte or arte in vistos:
+                continue
+            alb = g.get("collectionName") or ""
+            art = g.get("artistName") or ""
+            score = ((parecido(album_busca, alb) if album_busca else 0)
+                     + (parecido(artista, art) if artista else 0))
+            candidatos_itunes.append((-score, arte, alb, art))
+        candidatos_itunes.sort(key=lambda x: x[0])
+        for _, arte, alb, art in candidatos_itunes:
+            adicionar(arte, "iTunes", alb, art)
+
+    if len(opcoes) < limite:
+        aspas = lambda s: '"' + s.replace("\\", " ").replace('"', " ") + '"'
+        partes = []
+        if album_busca:
+            partes.append("releasegroup:%s" % aspas(album_busca))
+        if artista:
+            partes.append("artist:%s" % aspas(artista))
+        q = " AND ".join(partes)
+        if q:
+            dados = pedir("https://musicbrainz.org/ws/2/release-group",
+                          {"query": q, "fmt": "json", "limit": 10}, 1.1, "MusicBrainz", log)
+            grupos = list(dados.get("release-groups", []))
+            grupos.sort(key=lambda rg: -(
+                (parecido(album_busca, rg.get("title") or "") if album_busca else 0)
+                + (parecido(artista, "".join(c.get("name", "") + c.get("joinphrase", "")
+                                             for c in rg.get("artist-credit", []))) if artista else 0)
+            ))
+            for rg in grupos:
+                if len(opcoes) >= limite:
+                    break
+                rg_id = rg.get("id")
+                if not rg_id:
+                    continue
+                url_caa = "https://coverartarchive.org/release-group/%s/front-500" % rg_id
+                if url_caa in vistos or not capa_existe(url_caa):
+                    continue
+                alb = rg.get("title") or ""
+                art = "".join(c.get("name", "") + c.get("joinphrase", "")
+                              for c in rg.get("artist-credit", []))
+                adicionar(url_caa, "MusicBrainz", alb, art)
+
+    return opcoes[:limite]
 
 
 def opcoes_ydl(**extra):
@@ -430,7 +589,13 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
         capas = achado["capas"]
     f["album"] = f["album"] or "Desconhecido"
     try:
-        f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], pasta / (vid + ".jpg"))
+        destino_capa = pasta / (vid + ".jpg")
+        if aplicar_capa_salva(f["artista"], f["album"], destino_capa):
+            f["capa"] = True
+            f["capa_origem"] = "cache"
+            f["capa_t"] = int(time.time() * 1000)
+        else:
+            f["capa"] = baixar_capa(capas + [info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid], destino_capa)
         if not achado and any("falhou" in x for x in log):
             f["v"] = 0   # tenta identificar de novo na proxima vez
         f["tempo"] = {"audio_s": round(tempo_audio, 1), "busca_s": round(time.time() - inicio, 1)}
@@ -456,6 +621,12 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
     if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
         salva = json.loads(ficha.read_text())
         if reaproveitar(salva):
+            if salva.get("capa_origem") not in ("manual", "escolha"):
+                if aplicar_capa_salva(salva.get("artista"), salva.get("album"), pasta / (vid + ".jpg")):
+                    salva["capa"] = True
+                    salva["capa_origem"] = "cache"
+                    salva["capa_t"] = int(time.time() * 1000)
+                    ficha.write_text(json.dumps(salva))
             publicar(cancelado, prontas, i, salva)
             return
     marcar(cancelado, msg="Baixando: %s" % (item.get("title") or vid))
@@ -616,12 +787,40 @@ PAGINA = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
 <style>body{font-family:sans-serif;margin:16px;max-width:600px}input,button{font-size:16px;padding:8px;box-sizing:border-box}
 input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px solid #aaa;border-radius:8px;padding:8px;margin:10px 0}
 .d{border-color:#d80;border-width:3px}img{width:90px}.p{display:flex;gap:8px;margin:6px 0}.p img{width:48px;height:48px}select,input[type=number]{font-size:16px;padding:8px}
-a.b{display:block;border:1px solid #888;border-radius:6px;padding:8px;text-align:center;margin:6px 0;color:inherit;text-decoration:none}</style>
+a.b{display:block;border:1px solid #888;border-radius:6px;padding:8px;text-align:center;margin:6px 0;color:inherit;text-decoration:none}
+.topo{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.capa-box{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.topo img{width:90px;height:90px;object-fit:cover;border-radius:6px;display:block}
+.sem-capa{width:90px;height:90px;border:1px dashed #999;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#777;text-align:center;box-sizing:border-box}
+a.g{display:inline-flex;align-items:center;gap:4px;border:1px solid #888;border-radius:6px;padding:6px 10px;color:inherit;text-decoration:none;font-size:14px;white-space:nowrap}
+a.g.duv{background:#d80;border-color:#d80;color:#000;font-weight:bold}
+button.btn-mini{width:auto;font-size:13px;padding:6px 9px;margin:2px 0;border:1px solid #888;border-radius:6px;background:rgba(127,127,127,.1);color:inherit;cursor:pointer}
+.painel-capa{border:1px solid #999;border-radius:6px;padding:8px;margin:8px 0;background:rgba(127,127,127,.08)}
+.busca-row{display:flex;gap:6px;align-items:stretch}
+.busca-row input[type=text]{flex:1;width:auto;min-width:0;margin:0;font-size:15px}
+.busca-row button{width:auto;white-space:nowrap;margin:0}
+.msg-capa{font-size:13px;margin:6px 0;min-height:1em}
+.grid-capas{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}
+button.capa-opt{width:100%;margin:0;padding:4px;border:1px solid #888;border-radius:6px;background:rgba(127,127,127,.06);color:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:3px}
+.capa-opt img{width:100%;height:auto;aspect-ratio:1/1;object-fit:cover;border-radius:4px;display:block}
+.capa-opt small{font-size:11px;line-height:1.2;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:100%}
+label.btn-upload{position:relative;display:block;border:1px dashed #888;border-radius:6px;padding:8px;text-align:center;font-size:14px;margin-top:6px;cursor:pointer}
+label.btn-upload input[type=file]{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none}
+#crop-modal{position:fixed;inset:0;background:rgba(0,0,0,.92);color:#fff;z-index:999;display:none;flex-direction:column;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;gap:10px}
+#crop-modal h3{margin:0;font-size:18px;text-align:center}
+#crop-canvas{width:min(88vw,340px);height:min(88vw,340px);border:2px solid #fff;border-radius:6px;touch-action:none;background:#000;cursor:grab;display:block}
+#crop-controls{width:min(88vw,340px);display:flex;align-items:center;gap:10px;font-size:14px}
+#crop-zoom{flex:1;padding:0}
+#crop-msg{font-size:13px;color:#ffb4a2;min-height:1.2em;text-align:center}
+.crop-acoes{width:min(88vw,340px);display:flex;gap:8px}
+.crop-acoes button{flex:1;margin:0;border-radius:6px;border:1px solid #888;font-size:15px}
+#crop-aplicar{background:#d80;border-color:#d80;color:#000;font-weight:bold}
+#crop-cancelar{background:#333;color:#fff}</style>
 <h1>autoipod</h1>
 {% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Baixando em segundo plano...</p>
 <form method=post action=/cancelar><button>Cancelar download</button></form>
 {% if e.faixas %}<p>Concluídas: {{e.faixas|length}} de {{e.total}}</p>
-{% for f in e.faixas|reverse %}<div class=p>{% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
+{% for f in e.faixas|reverse %}<div class=p>{% if f.capa %}<img src="/capa/{{f.id}}{{'?t=' ~ f.capa_t if f.capa_t else ''}}">{% endif %}
 <span><b>{{f.titulo}}</b><br>{{f.artista}} · {{f.album}}</span></div>{% endfor %}{% endif %}{% endif %}
 {% if e.aviso %}<p><small>{{e.aviso}}</small></p>{% endif %}
 {% if e.fase == 'erro' %}<p><b>Erro:</b> {{e.msg}}</p>{% endif %}
@@ -632,15 +831,258 @@ a.b{display:block;border:1px solid #888;border-radius:6px;padding:8px;text-align
 <input type=url name=url value="{{request.args.get('url','')}}" placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
 {% if e.fase == 'revisar' %}<form method=post action=/voltar><button>← Voltar / Nova playlist</button></form>
 <p>Confira os dados. Borda laranja = sem certeza.</p>{% if e.duracao %}<p><small>Concluído em {{e.duracao}}</small></p>{% endif %}<form method=post action=/zip>
-{% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}">
-{% if f.capa %}<img src="/capa/{{f.id}}">{% endif %}
+{% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}" data-vid="{{f.id}}">
+<div class="topo">
+<div class="capa-box">
+<img id="capa-{{f.id}}" {% if f.capa %}src="/capa/{{f.id}}{{'?t=' ~ f.capa_t if f.capa_t else ''}}"{% endif %} alt="Capa" style="{{'' if f.capa else 'display:none'}}">
+{% if not f.capa %}<div id="semcapa-{{f.id}}" class="sem-capa">Sem capa</div>{% endif %}
+<button type="button" class="btn-mini" data-acao="painel" data-vid="{{f.id}}">✏️ Trocar capa</button>
+</div>
+<a class="g {{'' if f.certo else 'duv'}}" id="google-{{f.id}}" href="https://www.google.com/search?q={{ (f.titulo + ' ' + f.artista + ' album') | urlencode }}">🔍 Google</a>
+</div>
+<div id="painel-capa-{{f.id}}" class="painel-capa" style="display:none">
+<div class="busca-row">
+<input type="text" id="busca-album-{{f.id}}" value="{{'' if f.album == 'Desconhecido' else f.album}}" placeholder="Nome do álbum" enterkeyhint="search" data-vid="{{f.id}}">
+<button type="button" class="btn-mini" data-acao="buscar" data-vid="{{f.id}}">Buscar capas</button>
+</div>
+<div id="msg-capa-{{f.id}}" class="msg-capa"></div>
+<div id="grid-capas-{{f.id}}" class="grid-capas"></div>
+<label class="btn-upload">Não encontrei — enviar e recortar foto<input type="file" accept="image/*" data-vid="{{f.id}}"></label>
+</div>
 <p><small>No YouTube: {{f.original}}</small></p>
 <audio controls preload="none" src="/audio/{{f.id}}" style="width:100%;margin:6px 0"></audio>
 <label><input type=checkbox name="usar{{loop.index0}}" checked> incluir</label>
 {% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('faixa','Nº da faixa'),('ano','Ano')] %}
-<div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f[k]}}"></div>{% endfor %}
+<div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f[k]}}" {% if k in ('titulo','artista') %}data-google="{{f.id}}"{% endif %}></div>{% endfor %}
 </div>{% endfor %}<button>Gerar ZIP</button></form>
-<script>document.addEventListener('play',function(ev){document.querySelectorAll('audio').forEach(function(a){if(a!==ev.target)a.pause()})},true)</script>{% endif %}
+<div id="crop-modal" role="dialog" aria-modal="true" aria-label="Recortar capa">
+<h3>Recortar capa (1:1)</h3>
+<small>Arraste a imagem para enquadrar</small>
+<canvas id="crop-canvas" width="500" height="500"></canvas>
+<div id="crop-controls"><label for="crop-zoom">Zoom</label><input type="range" id="crop-zoom" min="1" max="4" step="0.02" value="1"></div>
+<div id="crop-msg"></div>
+<div class="crop-acoes"><button type="button" id="crop-cancelar">Cancelar</button><button type="button" id="crop-aplicar">Aplicar recorte</button></div>
+</div>
+<script>
+document.addEventListener('play',function(ev){document.querySelectorAll('audio').forEach(function(a){if(a!==ev.target)a.pause()})},true);
+(function(){
+  function campo(nome,vid){return document.querySelector('[name="'+nome+'_'+vid+'"]');}
+  function msgCapa(vid,txt){var el=document.getElementById('msg-capa-'+vid);if(el)el.textContent=txt||'';}
+  function mostrarCapa(vid,url){
+    var img=document.getElementById('capa-'+vid);
+    if(img){img.src=url;img.style.display='block';}
+    var sc=document.getElementById('semcapa-'+vid);
+    if(sc)sc.style.display='none';
+  }
+  function atualizarGoogle(vid){
+    var t=campo('titulo',vid),a=campo('artista',vid),g=document.getElementById('google-'+vid);
+    if(!g)return;
+    var q=((t?t.value:'')+' '+(a?a.value:'')+' album').trim();
+    g.href='https://www.google.com/search?q='+encodeURIComponent(q);
+  }
+  function aplicarCapaRemota(vid,item,btn){
+    msgCapa(vid,'Aplicando capa...');
+    if(btn)btn.disabled=true;
+    var corpo=item.local?{local:item.local}:{url:item.url};
+    fetch('/capa/'+encodeURIComponent(vid),{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(corpo)
+    }).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});})
+    .then(function(res){
+      if(!res.ok||!res.d.ok){msgCapa(vid,res.d.erro||'Não foi possível aplicar a capa.');return;}
+      mostrarCapa(vid,res.d.capa);
+      msgCapa(vid,'Capa atualizada!');
+    }).catch(function(){
+      msgCapa(vid,'Falha de conexão ao aplicar a capa.');
+    }).finally(function(){if(btn)btn.disabled=false;});
+  }
+  function buscarCapas(vid,btn){
+    var inpAlb=document.getElementById('busca-album-'+vid);
+    var inpArt=campo('artista',vid);
+    var album=(inpAlb?inpAlb.value:'').trim();
+    var artista=(inpArt?inpArt.value:'').trim();
+    var grid=document.getElementById('grid-capas-'+vid);
+    if(grid)grid.innerHTML='';
+    if(!album&&!artista){msgCapa(vid,'Digite o nome do álbum ou artista.');return;}
+    msgCapa(vid,'Buscando capas...');
+    if(btn){btn.disabled=true;btn.textContent='Buscando...';}
+    fetch('/buscar_capas',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({album:album,artista:artista})
+    }).then(function(r){return r.json();})
+    .then(function(d){
+      var opcoes=(d&&d.opcoes)||[];
+      if(!opcoes.length){msgCapa(vid,'Nenhuma capa encontrada. Use o envio de foto abaixo.');return;}
+      msgCapa(vid,'Toque em uma capa para aplicar:');
+      opcoes.forEach(function(item){
+        var b=document.createElement('button');
+        b.type='button';
+        b.className='capa-opt';
+        var im=document.createElement('img');
+        im.src=item.url;
+        im.alt=item.album||'Capa';
+        im.loading='lazy';
+        im.onerror=function(){
+          b.remove();
+          if(grid&&!grid.children.length)msgCapa(vid,'As capas retornadas não carregaram. Tente enviar uma foto.');
+        };
+        var sm=document.createElement('small');
+        sm.textContent=item.fonte+(item.album?' · '+item.album:'');
+        b.appendChild(im);
+        b.appendChild(sm);
+        b.addEventListener('click',function(){aplicarCapaRemota(vid,item,b);});
+        if(grid)grid.appendChild(b);
+      });
+    }).catch(function(){
+      msgCapa(vid,'Erro ao buscar capas.');
+    }).finally(function(){if(btn){btn.disabled=false;btn.textContent='Buscar capas';}});
+  }
+
+  document.addEventListener('click',function(ev){
+    var b=ev.target.closest('button[data-acao]');
+    if(!b)return;
+    var vid=b.getAttribute('data-vid'),acao=b.getAttribute('data-acao');
+    if(acao==='painel'){
+      var p=document.getElementById('painel-capa-'+vid);
+      if(p)p.style.display=(p.style.display==='none'?'block':'none');
+    }else if(acao==='buscar'){
+      buscarCapas(vid,b);
+    }
+  });
+  document.addEventListener('input',function(ev){
+    var vid=ev.target.getAttribute&&ev.target.getAttribute('data-google');
+    if(vid)atualizarGoogle(vid);
+  });
+  document.addEventListener('keydown',function(ev){
+    if(ev.key==='Enter'&&ev.target.id&&ev.target.id.indexOf('busca-album-')===0){
+      ev.preventDefault();
+      var vid=ev.target.getAttribute('data-vid');
+      var btn=ev.target.parentNode.querySelector('button[data-acao="buscar"]');
+      buscarCapas(vid,btn);
+    }
+  });
+
+  // Modal de recorte 1:1 (HTML5 Canvas puro, touch/mouse + zoom)
+  var modal=document.getElementById('crop-modal');
+  var canvas=document.getElementById('crop-canvas');
+  var ctx=canvas.getContext('2d');
+  var zoomInp=document.getElementById('crop-zoom');
+  var cropMsg=document.getElementById('crop-msg');
+  var btnCancelar=document.getElementById('crop-cancelar');
+  var btnAplicar=document.getElementById('crop-aplicar');
+  var cropImg=null,cropObjUrl=null,cropVid=null,cropZoom=1,cropX=0,cropY=0;
+  var arrastando=false,ultX=0,ultY=0,pointerAtivo=null;
+
+  function desenharRecorte(){
+    if(!cropImg)return;
+    var w=cropImg.naturalWidth,h=cropImg.naturalHeight;
+    if(!w||!h)return;
+    var base=Math.max(500/w,500/h);
+    var dw=w*base*cropZoom,dh=h*base*cropZoom;
+    var maxX=Math.max(0,(dw-500)/2),maxY=Math.max(0,(dh-500)/2);
+    cropX=Math.max(-maxX,Math.min(maxX,cropX));
+    cropY=Math.max(-maxY,Math.min(maxY,cropY));
+    ctx.fillStyle='#000';
+    ctx.fillRect(0,0,500,500);
+    ctx.drawImage(cropImg,(500-dw)/2+cropX,(500-dh)/2+cropY,dw,dh);
+  }
+  function fecharModal(){
+    modal.style.display='none';
+    cropImg=null;cropVid=null;arrastando=false;pointerAtivo=null;
+    cropMsg.textContent='';
+    btnAplicar.disabled=false;btnCancelar.disabled=false;btnAplicar.textContent='Aplicar recorte';
+    if(cropObjUrl){URL.revokeObjectURL(cropObjUrl);cropObjUrl=null;}
+  }
+  document.addEventListener('change',function(ev){
+    var inp=ev.target;
+    if(inp.type!=='file'||!inp.getAttribute('data-vid'))return;
+    var vid=inp.getAttribute('data-vid');
+    var file=inp.files&&inp.files[0];
+    inp.value='';
+    if(!file)return;
+    if(cropObjUrl){URL.revokeObjectURL(cropObjUrl);cropObjUrl=null;}
+    var url=URL.createObjectURL(file);
+    var im=new Image();
+    im.onload=function(){
+      cropObjUrl=url;cropImg=im;cropVid=vid;
+      cropZoom=1;cropX=0;cropY=0;zoomInp.value='1';
+      cropMsg.textContent='';
+      modal.style.display='flex';
+      desenharRecorte();
+    };
+    im.onerror=function(){
+      URL.revokeObjectURL(url);
+      msgCapa(vid,'Não foi possível abrir essa imagem.');
+    };
+    im.src=url;
+  });
+  zoomInp.addEventListener('input',function(){
+    if(!cropImg)return;
+    var novo=parseFloat(zoomInp.value)||1;
+    var razao=novo/cropZoom;
+    cropX*=razao;cropY*=razao;cropZoom=novo;
+    desenharRecorte();
+  });
+  canvas.addEventListener('pointerdown',function(ev){
+    if(!cropImg||pointerAtivo!==null)return;
+    arrastando=true;pointerAtivo=ev.pointerId;ultX=ev.clientX;ultY=ev.clientY;
+    if(canvas.setPointerCapture)canvas.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  });
+  canvas.addEventListener('pointermove',function(ev){
+    if(!arrastando||ev.pointerId!==pointerAtivo)return;
+    var rect=canvas.getBoundingClientRect();
+    var esc=rect.width?(500/rect.width):1;
+    cropX+=(ev.clientX-ultX)*esc;
+    cropY+=(ev.clientY-ultY)*esc;
+    ultX=ev.clientX;ultY=ev.clientY;
+    desenharRecorte();
+    ev.preventDefault();
+  });
+  function soltar(ev){
+    if(ev.pointerId!==pointerAtivo)return;
+    arrastando=false;pointerAtivo=null;
+  }
+  canvas.addEventListener('pointerup',soltar);
+  canvas.addEventListener('pointercancel',soltar);
+  btnCancelar.addEventListener('click',fecharModal);
+  btnAplicar.addEventListener('click',function(){
+    if(!cropImg||!cropVid)return;
+    var vid=cropVid;
+    btnAplicar.disabled=true;btnCancelar.disabled=true;btnAplicar.textContent='Salvando...';
+    cropMsg.textContent='';
+    canvas.toBlob(function(blob){
+      if(!blob){
+        cropMsg.textContent='Falha ao gerar JPEG recortado.';
+        btnAplicar.disabled=false;btnCancelar.disabled=false;btnAplicar.textContent='Aplicar recorte';
+        return;
+      }
+      var fd=new FormData();
+      fd.append('imagem',blob,'capa.jpg');
+      var a=campo('artista',vid),alb=campo('album',vid);
+      fd.append('artista',a?a.value.trim():'');
+      fd.append('album',alb?alb.value.trim():'');
+      fetch('/capa/'+encodeURIComponent(vid),{method:'POST',body:fd})
+      .then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});})
+      .then(function(res){
+        if(!res.ok||!res.d.ok){
+          cropMsg.textContent=res.d.erro||'Não foi possível salvar a capa.';
+          btnAplicar.disabled=false;btnCancelar.disabled=false;btnAplicar.textContent='Aplicar recorte';
+          return;
+        }
+        mostrarCapa(vid,res.d.capa);
+        msgCapa(vid,res.d.salva_cache?'Capa atualizada e salva para este álbum!':'Capa atualizada!');
+        fecharModal();
+      }).catch(function(){
+        cropMsg.textContent='Falha de conexão ao enviar a capa.';
+        btnAplicar.disabled=false;btnCancelar.disabled=false;btnAplicar.textContent='Aplicar recorte';
+      });
+    },'image/jpeg',0.90);
+  });
+})();
+</script>{% endif %}
 </html>"""
 
 
@@ -726,6 +1168,13 @@ def voltar():
     return redirect("/")
 
 
+def encontrar_faixa(vid):
+    for f in estado["faixas"]:
+        if f.get("id") == vid:
+            return f
+    return None
+
+
 @app.get("/capa/<vid>")
 def capa(vid):
     if not re.fullmatch(r"[\w-]+", vid) or not estado["pasta"]:
@@ -733,7 +1182,95 @@ def capa(vid):
     arq = estado["pasta"] / (vid + ".jpg")
     if not arq.exists():
         abort(404)
-    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "max-age=3600"}
+    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "no-cache"}
+
+
+@app.get("/capa_salva/<chave>")
+def capa_salva(chave):
+    if not re.fullmatch(r"\w+", chave):
+        abort(404)
+    base = pasta_capas_salvas().resolve()
+    arq = (base / (chave + ".jpg")).resolve()
+    if arq.parent != base or not arq.exists():
+        abort(404)
+    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "no-cache"}
+
+
+@app.post("/buscar_capas")
+def buscar_capas():
+    dados = request.get_json(silent=True) or request.form
+    album = (dados.get("album") or "").strip()
+    artista = (dados.get("artista") or "").strip()
+    if not album and not artista:
+        return jsonify({"opcoes": []})
+    return jsonify({"opcoes": buscar_capas_opcoes(album, artista, limite=6)})
+
+
+@app.post("/capa/<vid>")
+def atualizar_capa(vid):
+    if not re.fullmatch(r"[\w-]+", vid) or not estado["pasta"]:
+        abort(404)
+    with trava:
+        f = encontrar_faixa(vid)
+    if not f:
+        abort(404)
+
+    destino = estado["pasta"] / (vid + ".jpg")
+    salva_cache = False
+    origem = "escolha"
+
+    arq = request.files.get("imagem")
+    if arq is not None:
+        dados_img = arq.read(TAMANHO_MAX_CAPA + 1)
+        if not dados_img or len(dados_img) > TAMANHO_MAX_CAPA:
+            return jsonify({"ok": False, "erro": "Imagem vazia ou grande demais (máx. 15 MB)."}), 400
+        try:
+            salvar_jpeg(dados_img, destino)
+        except Exception:
+            return jsonify({"ok": False, "erro": "Arquivo de imagem inválido."}), 400
+        artista = (request.form.get("artista") or f.get("artista") or "").strip()
+        album = (request.form.get("album") or f.get("album") or "").strip()
+        try:
+            salva_cache = salvar_capa_pessoal(destino, artista, album) is not None
+        except Exception as e:
+            print("Capa personalizada nao salva no cache:", e)
+        origem = "manual"
+    else:
+        payload = request.get_json(silent=True) or request.form
+        chave_local = (payload.get("local") or "").strip()
+        url = (payload.get("url") or "").strip()
+        if not chave_local and url.startswith("/capa_salva/"):
+            m = re.fullmatch(r"/capa_salva/(\w+)(?:\?[^#]*)?", url)
+            if m:
+                chave_local = m.group(1)
+        if chave_local:
+            if not re.fullmatch(r"\w+", chave_local):
+                return jsonify({"ok": False, "erro": "Referência de capa inválida."}), 400
+            base = pasta_capas_salvas().resolve()
+            arq_local = (base / (chave_local + ".jpg")).resolve()
+            if arq_local.parent != base or not arq_local.exists():
+                return jsonify({"ok": False, "erro": "Capa salva não encontrada."}), 404
+            try:
+                salvar_jpeg(arq_local.read_bytes(), destino)
+            except Exception:
+                return jsonify({"ok": False, "erro": "Não foi possível aplicar a capa salva."}), 500
+            origem = "cache"
+        elif url:
+            if not url_capa_permitida(url):
+                return jsonify({"ok": False, "erro": "Origem de imagem não permitida."}), 400
+            if not baixar_capa([url], destino):
+                return jsonify({"ok": False, "erro": "Não foi possível baixar a capa selecionada."}), 502
+            origem = "escolha"
+        else:
+            return jsonify({"ok": False, "erro": "Nenhuma imagem ou URL enviada."}), 400
+
+    ts = int(time.time() * 1000)
+    with trava:
+        f["capa"] = True
+        f["capa_origem"] = origem
+        f["capa_t"] = ts
+        (estado["pasta"] / (vid + ".json")).write_text(json.dumps(f))
+    return jsonify({"ok": True, "capa": "/capa/%s?t=%d" % (vid, ts), "salva_cache": salva_cache})
 
 
 @app.get("/audio/<vid>")
