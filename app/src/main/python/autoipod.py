@@ -800,10 +800,10 @@ button.btn-mini{width:auto;font-size:13px;padding:6px 9px;margin:2px 0;border:1p
 .busca-row input[type=text]{flex:1;width:auto;min-width:0;margin:0;font-size:15px}
 .busca-row button{width:auto;white-space:nowrap;margin:0}
 .msg-capa{font-size:13px;margin:6px 0;min-height:1em}
-.grid-capas{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}
-button.capa-opt{width:100%;margin:0;padding:4px;border:1px solid #888;border-radius:6px;background:rgba(127,127,127,.06);color:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:3px}
-.capa-opt img{width:100%;height:auto;aspect-ratio:1/1;object-fit:cover;border-radius:4px;display:block}
-.capa-opt small{font-size:11px;line-height:1.2;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:100%}
+.grid-capas{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;box-sizing:border-box;align-items:start;margin:8px 0}
+button.capa-opt{width:100%;height:auto;min-width:0;min-height:0;overflow:hidden;margin:0;padding:4px;border:1px solid #888;border-radius:6px;background:rgba(127,127,127,.06);color:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;gap:3px;box-sizing:border-box}
+.capa-opt img{width:100%;height:auto;aspect-ratio:1/1;object-fit:cover;border-radius:4px;display:block;flex:0 0 auto}
+.capa-opt small{font-size:11px;line-height:1.2;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;width:100%;min-width:0;box-sizing:border-box}
 label.btn-upload{position:relative;display:block;border:1px dashed #888;border-radius:6px;padding:8px;text-align:center;font-size:14px;margin-top:6px;cursor:pointer}
 label.btn-upload input[type=file]{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none}
 #crop-modal{position:fixed;inset:0;background:rgba(0,0,0,.92);color:#fff;z-index:999;display:none;flex-direction:column;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;gap:10px}
