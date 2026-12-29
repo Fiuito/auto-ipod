@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """autoipod: playlist do YouTube -> ZIP de M4A com tags e capas, para iPod/iTunes."""
-import io, json, os, re, shutil, tempfile, threading, time, zipfile
+import hashlib, io, json, os, re, shutil, tempfile, threading, time, unicodedata, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 from flask import Flask, abort, jsonify, redirect, render_template_string, request, send_file
@@ -31,7 +31,7 @@ trava = threading.Lock()
 cancelamento = threading.Event()  # um por download
 trava_ritmo = threading.Lock()
 proximo, penalidade = {}, {}  # controle de ritmo por servico, entre threads
-VERSAO = 5
+VERSAO = 6
 ESTRUTURAS = {"artista_album": "Artista/Álbum/01 - Título.m4a", "artista": "Artista/01 - Título.m4a",
               "tudo_junto": "01 - Artista - Título.m4a"}
 PADRAO = {"simultaneos": 3, "estrutura": "artista_album", "relatorio": True, "uri": "", "pasta_nome": ""}
@@ -71,12 +71,25 @@ def pasta_capas_salvas():
     return TRABALHO.parent / "capas_salvas"
 
 
+def pasta_albuns_cache():
+    return TRABALHO.parent / "albuns_cache"
+
+
+def nome_chave_seguro(art, alb, ext):
+    """Gera nome de arquivo estavel e sempre bem abaixo do limite de 255 bytes do Android/Linux."""
+    base_nome = "%s_%s" % (art, alb)
+    if len((base_nome + ext).encode("utf-8")) > 100:
+        h = hashlib.sha1(base_nome.encode("utf-8")).hexdigest()[:12]
+        base_nome = "%s_%s_%s" % (art[:38], alb[:38], h)
+    return base_nome + ext
+
+
 def arquivo_capa_salva(artista, album):
     """Caminho da capa personalizada em capas_salvas/, ou None se faltar dados ou for Desconhecido."""
     art, alb = norm(artista), norm(album)
     if not art or not alb or alb == "desconhecido":
         return None
-    return pasta_capas_salvas() / ("%s_%s.jpg" % (art, alb))
+    return pasta_capas_salvas() / nome_chave_seguro(art, alb, ".jpg")
 
 
 def copiar_atomico(origem, destino):
@@ -220,8 +233,126 @@ def base(t):
     return re.sub(r"\s+-\s+.*\b(?:live|ao vivo|acoustic|ac[uú]stico|remix|unplugged)\b.*$", "", t, flags=re.I).strip() or t
 
 
+def sem_acento(t):
+    return "".join(c for c in unicodedata.normalize("NFKD", str(t or "")) if not unicodedata.combining(c))
+
+
 def norm(t):
     return re.sub(r"\W+", "", (t or "").lower())
+
+
+def norm_busca(t):
+    return re.sub(r"\W+", "", sem_acento(t).lower())
+
+
+def edicao_album(album):
+    """Detecta indicacao explicita de regiao/edicao (us/uk/jp/br) em nomes de album."""
+    s = sem_acento(album or "")
+    grupos = re.findall(r"[\(\[]([^\)\]]*)[\)\]]", s)
+    m_suf = re.search(r"\s[-–—]\s([^\(\[\]]+)$", s)
+    if m_suf:
+        grupos.append(m_suf.group(1))
+    alvo = " ".join(grupos).lower()
+    if re.search(r"\b(us|usa|u\.s\.|american)(?:\s+(?:version|edition|release|mix))?\b", alvo):
+        return "us"
+    if re.search(r"\b(uk|u\.k\.|british)(?:\s+(?:version|edition|release|mix))?\b", alvo):
+        return "uk"
+    if re.search(r"\b(japan|japanese|jp)(?:\s+(?:version|edition|release|bonus))?\b", alvo):
+        return "jp"
+    if re.search(r"\b(brazil|brazilian|brasil|br)(?:\s+(?:version|edition|release))?\b", alvo):
+        return "br"
+    return ""
+
+
+_SUFIXO_ALBUM = re.compile(
+    r"\b(?:remaster(?:ed)?|deluxe|expanded|anniversary|collector'?s?|special|standard|bonus(?:\s+track)?|"
+    r"limited|super\s+deluxe|reissue|mono|stereo|edition|edi[cç][aã]o|version|vers[aã]o|"
+    r"us|usa|u\.s\.|uk|u\.k\.|jp|japan|japanese|br|brasil|brazil|original\s+motion\s+picture|"
+    r"feat|ft|with|explicit|clean|digital|vinyl|cd|lp)\b|\b(?:19|20)\d{2}\b",
+    re.I,
+)
+_ALBUM_VIVO = re.compile(r"\b(?:live|ao\s+vivo|acoustic|ac[uú]stico|unplugged|remix(?:es)?)\b", re.I)
+
+
+def limpar_nome_album(album):
+    """Remove sufixos de remaster/edicao/regiao para agrupar e comparar albuns (mantem Live/Unplugged/Acoustic)."""
+    t = (album or "").strip()
+    t = re.sub(r"\s*-\s*(?:Single|EP)$", "", t, flags=re.I)
+    def _limpar_par(m):
+        conteudo = m.group(1).strip()
+        if _ALBUM_VIVO.search(conteudo):
+            return m.group(0)
+        if _SUFIXO_ALBUM.search(conteudo):
+            return ""
+        return m.group(0)
+    t = re.sub(r"\s*[\(\[]([^\)\]]*)[\)\]]", _limpar_par, t)
+    t = re.sub(
+        r"\s+[-–—:]\s+(?:[^-–—]*\b(?:remaster(?:ed)?|deluxe|expanded|anniversary|special\s+edition|bonus\s+track|"
+        r"reissue|edition|version)\b.*)$",
+        "", t, flags=re.I,
+    )
+    return re.sub(r"\s+", " ", t).strip() or (album or "").strip()
+
+
+def chave_album(album):
+    """Chave de agrupamento local/cache: une Remaster/Deluxe e preserva edicoes explicitas (US/UK/JP)."""
+    base_k = norm_busca(limpar_nome_album(album)) or "desconhecido"
+    if base_k == "desconhecido":
+        return "desconhecido"
+    ed = edicao_album(album)
+    if ed in ("us", "uk", "jp"):
+        return "%s_%s" % (base_k, ed)
+    return base_k
+
+
+_NAO_GENERO_MB = {
+    "seen live", "favorite", "favorites", "favourites", "albums i own", "owned",
+    "under 2000 listeners", "fixme", "check", "vinyl", "cd", "mp3", "flac",
+    "brazil", "brazilian", "usa", "us", "uk", "american", "british", "english",
+    "male vocalists", "female vocalists", "awesome", "great", "love", "classic",
+    "spotify", "itunes", "youtube", "to listen", "best", "top", "good",
+    "album", "single", "ep", "live", "compilation", "soundtrack", "favorite albums",
+}
+_SIGLAS_GENERO = {
+    "mpb": "MPB", "r&b": "R&B", "rnb": "R&B", "edm": "EDM", "k-pop": "K-Pop",
+    "j-rock": "J-Rock", "j-pop": "J-Pop", "c-pop": "C-Pop", "d&b": "D&B",
+    "hip-hop": "Hip-Hop", "hip hop": "Hip-Hop", "lo-fi": "Lo-Fi", "lofi": "Lo-Fi",
+    "synth-pop": "Synth-Pop", "alt-rock": "Alt-Rock", "post-punk": "Post-Punk",
+    "pop/rock": "Pop/Rock", "bossa nova": "Bossa Nova", "rock and roll": "Rock & Roll",
+    "rock & roll": "Rock & Roll", "uk garage": "UK Garage", "id": "IDM",
+}
+
+
+def formatar_genero(nome):
+    s = re.sub(r"\s+", " ", str(nome or "")).strip()
+    if not s:
+        return ""
+    return _SIGLAS_GENERO.get(s.lower(), s.title())
+
+
+def escolher_genero_mb(genres=None, tags=None):
+    """Prefere generos oficiais do MusicBrainz; fallback em tags filtradas por relevancia."""
+    gens = [g for g in (genres or []) if isinstance(g, dict) and (g.get("name") or "").strip()]
+    if gens:
+        gens.sort(key=lambda g: (-(g.get("count") or 0), g.get("name", "")))
+        return formatar_genero(gens[0]["name"])
+    candidatos_t = []
+    for t in (tags or []):
+        if not isinstance(t, dict):
+            continue
+        nome = re.sub(r"\s+", " ", (t.get("name") or "")).strip()
+        low = nome.lower()
+        if (not nome or len(nome) < 2 or len(nome) > 30 or low in _NAO_GENERO_MB
+                or re.fullmatch(r"(?:19|20)?\d{2}s?|\d+", low)):
+            continue
+        cnt = int(t.get("count") or 0)
+        if cnt < 0:
+            continue
+        candidatos_t.append((-cnt, nome))
+    if not candidatos_t:
+        return ""
+    candidatos_t.sort()
+    return formatar_genero(candidatos_t[0][1])
 
 
 def confere(titulo, artista, nome, nome_art):
@@ -299,7 +430,10 @@ def buscar_itunes(titulo, artista, duracao, log):
             arte = (g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
             opcoes.append((ordem, {"titulo": sem_extras(g["trackName"]), "artista": g["artistName"],
                                    "album": re.sub(r" - (Single|EP)$", "", album), "ano": data[:4] if data != "9999" else "",
-                                   "faixa": str(g.get("trackNumber") or ""), "capas": [arte] if arte else [],
+                                   "faixa": str(g.get("trackNumber") or ""),
+                                   "disco": str(g.get("discNumber") or 1),
+                                   "genero": (g.get("primaryGenreName") or "").strip(),
+                                   "capas": [arte] if arte else [],
                                    "certo": firme and not (coletanea or versao or mesmo_nome), "coletanea": coletanea}))
         if opcoes:
             return min(opcoes, key=lambda o: o[0])[1]
@@ -308,10 +442,25 @@ def buscar_itunes(titulo, artista, duracao, log):
 
 def numero_da_faixa(release, titulo, log):
     dados = pedir("https://musicbrainz.org/ws/2/release/%s" % release, {"inc": "recordings", "fmt": "json"}, 1.1, "MusicBrainz", log)
-    for disco in dados.get("media", []):
+    for d_idx, disco in enumerate(dados.get("media", []), 1):
         for t in disco.get("tracks", []):
             if parecido(titulo, sem_extras(t.get("title"))) > 0.9:
-                return str(t.get("position") or "")
+                return str(t.get("position") or ""), str(d_idx)
+    return "", ""
+
+
+def genero_mb_do_grupo(rg_id, rec_id, log):
+    """Busca generos/tags oficiais no MusicBrainz (release-group primeiro, depois recording)."""
+    if rg_id:
+        det = pedir("https://musicbrainz.org/ws/2/release-group/%s" % rg_id,
+                    {"inc": "genres+tags", "fmt": "json"}, 1.1, "MusicBrainz", log)
+        gen = escolher_genero_mb(det.get("genres"), det.get("tags"))
+        if gen:
+            return gen
+    if rec_id:
+        det = pedir("https://musicbrainz.org/ws/2/recording/%s" % rec_id,
+                    {"inc": "genres+tags", "fmt": "json"}, 1.1, "MusicBrainz", log)
+        return escolher_genero_mb(det.get("genres"), det.get("tags"))
     return ""
 
 
@@ -342,18 +491,25 @@ def buscar_mb(titulo, artista, duracao, log):
             data = rel.get("date") or "9999"
             midias = rel.get("media") or []
             faixa = midias[0]["track"][0].get("number", "") if midias and midias[0].get("track") else ""
+            gen_busca = escolher_genero_mb(g.get("genres"), (g.get("tags") or []) + (grupo.get("tags") or []))
             ordem = (coletanea, rel.get("status") != "Official", grupo.get("primary-type") != "Album", homonimo(album, nome_art), data[:4], dif >= 10, data)
             opcoes.append((ordem, {"titulo": g["title"], "artista": nome_art, "album": album,
                                    "ano": data[:4] if data != "9999" else "", "faixa": faixa if str(faixa).isdigit() else "",
-                                   "release": rel.get("id"),
+                                   "disco": "1", "genero": gen_busca,
+                                   "release": rel.get("id"), "release_group": grupo.get("id"), "recording": g.get("id"),
                                    "capas": ["https://coverartarchive.org/release/%s/front-500" % rel.get("id"),
                                              "https://coverartarchive.org/release-group/%s/front-500" % grupo.get("id")],
                                    "certo": firme and not (coletanea or homonimo(album, nome_art)) and dif < 10, "coletanea": coletanea}))
     if not opcoes:
         return None
     r = min(opcoes, key=lambda o: o[0])[1]
-    if not r["faixa"]:
-        r["faixa"] = numero_da_faixa(r["release"], titulo, log)
+    if not r["faixa"] and r.get("release"):
+        num, disco = numero_da_faixa(r["release"], titulo, log)
+        r["faixa"] = num
+        if disco:
+            r["disco"] = disco
+    if not r.get("genero"):
+        r["genero"] = genero_mb_do_grupo(r.get("release_group"), r.get("recording"), log)
     return r
 
 
@@ -570,7 +726,7 @@ def publicar(cancelado, prontas, i, f):
             estado["faixas"] = [prontas[k] for k in sorted(prontas)]
 
 
-def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
+def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio, capa_preservada=None):
     """Identifica a musica e baixa a capa. Roda em paralelo com o proximo download."""
     if cancelado.is_set():
         return
@@ -581,16 +737,20 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
     except Exception as e:
         log.append("identificacao falhou: %s" % str(e)[:150])
     f = {"id": vid, "v": VERSAO, "titulo": titulo, "artista": artista, "album": info.get("album") or "", "faixa": "",
-         "ano": str(info.get("release_year") or ""), "certo": False, "capa": False,
+         "disco": "1", "ano": str(info.get("release_year") or ""), "genero": "", "incluir": True, "certo": False, "capa": False,
          "original": info.get("title") or "", "canal": info.get("uploader") or "", "log": log}
     capas = []
     if achado:
-        f.update({k: achado[k] for k in ("titulo", "artista", "album", "ano", "faixa", "certo")})
+        f.update({k: achado[k] for k in ("titulo", "artista", "album", "ano", "faixa", "disco", "genero", "certo") if k in achado})
         capas = achado["capas"]
     f["album"] = f["album"] or "Desconhecido"
     try:
         destino_capa = pasta / (vid + ".jpg")
-        if aplicar_capa_salva(f["artista"], f["album"], destino_capa):
+        if capa_preservada and capa_preservada.get("capa_origem") in ("manual", "escolha") and destino_capa.exists():
+            f["capa"] = True
+            f["capa_origem"] = capa_preservada["capa_origem"]
+            f["capa_t"] = int(capa_preservada.get("capa_t") or int(time.time() * 1000))
+        elif aplicar_capa_salva(f["artista"], f["album"], destino_capa):
             f["capa"] = True
             f["capa_origem"] = "cache"
             f["capa_t"] = int(time.time() * 1000)
@@ -599,17 +759,18 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio):
         if not achado and any("falhou" in x for x in log):
             f["v"] = 0   # tenta identificar de novo na proxima vez
         f["tempo"] = {"audio_s": round(tempo_audio, 1), "busca_s": round(time.time() - inicio, 1)}
-        (pasta / (vid + ".json")).write_text(json.dumps(f))
+        (pasta / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
     except Exception as e:
         log.append("capa/ficha falhou: %s" % str(e)[:150])
     publicar(cancelado, prontas, i, f)
 
 
 def reaproveitar(salva):
-    """Fichas da v6 marcadas como certas continuam valendo (evita consultar o YouTube de novo)."""
+    """Fichas da v6 continuam valendo; fichas v4/v5 sem genero sao reidentificadas sem rebaixar audio."""
     if salva.get("v") == VERSAO:
         return True
-    return salva.get("v") == 4 and salva.get("certo") and "instrumental" not in salva.get("album", "").lower()
+    return (salva.get("v") in (4, 5) and salva.get("certo") and bool(salva.get("genero"))
+            and "instrumental" not in salva.get("album", "").lower())
 
 
 def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tarefas):
@@ -618,15 +779,17 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
         return
     vid = item["id"]
     ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
+    salva_antiga = None
     if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
-        salva = json.loads(ficha.read_text())
+        salva = json.loads(ficha.read_text(encoding="utf-8"))
+        salva_antiga = salva
         if reaproveitar(salva):
             if salva.get("capa_origem") not in ("manual", "escolha"):
                 if aplicar_capa_salva(salva.get("artista"), salva.get("album"), pasta / (vid + ".jpg")):
                     salva["capa"] = True
                     salva["capa_origem"] = "cache"
                     salva["capa_t"] = int(time.time() * 1000)
-                    ficha.write_text(json.dumps(salva))
+                    ficha.write_text(json.dumps(salva, ensure_ascii=False), encoding="utf-8")
             publicar(cancelado, prontas, i, salva)
             return
     marcar(cancelado, msg="Baixando: %s" % (item.get("title") or vid))
@@ -651,7 +814,7 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
     if not info:
         falhas.append("%s: %s" % (item.get("title") or vid, erro))
         return
-    tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio))
+    tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio, salva_antiga))
 
 
 def esperar(tarefas, cancelado):
@@ -740,6 +903,8 @@ def gerar_zip(pasta, nome, faixas, estrutura="artista_album", saida=None):
     usados, lista = set(), ["#EXTM3U"]
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_STORED) as z:
         for f in faixas:
+            if not f.get("incluir", True):
+                continue
             audio, capa = pasta / (f["id"] + ".m4a"), pasta / (f["id"] + ".jpg")
             m = MP4(audio)
             if m.tags is None:
@@ -751,6 +916,8 @@ def gerar_zip(pasta, nome, faixas, estrutura="artista_album", saida=None):
                 m["trkn"] = [(num, 0)]
             if f["ano"]:
                 m["\xa9day"] = f["ano"]
+            if f.get("genero"):
+                m["\xa9gen"] = f["genero"]
             if capa.exists():
                 m["covr"] = [MP4Cover(capa.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
             m.save()
@@ -781,6 +948,583 @@ def exportar(pasta, nome, faixas):
         return str(reserva), "Não consegui gravar na pasta escolhida (%s); o ZIP foi para Download." % str(e)[:150]
 
 
+CACHE_ALBUM_V = 2
+
+
+def _mtime_seguro(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _numero_int(valor, padrao=0):
+    m = re.search(r"\d+", str(valor or ""))
+    return int(m.group(0)) if m else padrao
+
+
+def _nome_album_display(contagens):
+    """Escolhe o nome mais claro entre variacoes do mesmo album (ex.: prefere com edicao US/UK ou sem lixo)."""
+    if not contagens:
+        return "Desconhecido"
+    itens = []
+    for nome, qtd in contagens.items():
+        tem_ed = 1 if edicao_album(nome) in ("us", "uk", "jp") else 0
+        limpo = 1 if nome == limpar_nome_album(nome) else 0
+        itens.append((-qtd, -tem_ed, -limpo, len(nome), nome))
+    itens.sort()
+    return itens[0][4]
+
+
+def escanear_biblioteca():
+    """Varre os .json com .m4a local em TRABALHO (mais recentes primeiro) e agrupa Artista -> Album."""
+    if not TRABALHO.exists():
+        return []
+    candidatos_json = [
+        arq for arq in TRABALHO.rglob("*.json")
+        if not any(parte.startswith("tmp-") for parte in arq.parts)
+    ]
+    candidatos_json.sort(key=_mtime_seguro, reverse=True)
+
+    vistos = set()
+    artistas = {}
+    for arq in candidatos_json:
+        vid = arq.stem
+        audio = arq.with_suffix(".m4a")
+        if vid in vistos or not audio.exists():
+            continue
+        try:
+            f = json.loads(arq.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(f, dict):
+            continue
+        fid = (f.get("id") or "").strip()
+        if not fid or fid in vistos:
+            continue
+        vistos.add(vid)
+        vistos.add(fid)
+
+        artista = (f.get("artista") or "").strip() or "Desconhecido"
+        album = (f.get("album") or "").strip() or "Desconhecido"
+        art_k = norm_busca(artista) or "desconhecido"
+        alb_k = chave_album(album)
+        pl = arq.parent.name
+        capa_arq = arq.with_suffix(".jpg")
+        capa_t = int(f.get("capa_t") or 0)
+        capa_url = ""
+        if capa_arq.exists():
+            capa_url = "/capa_local/%s/%s" % (quote(pl, safe=""), quote(vid, safe=""))
+            if capa_t:
+                capa_url += "?t=%d" % capa_t
+        if not capa_url:
+            salva = arquivo_capa_salva(artista, album)
+            if salva and salva.exists():
+                capa_url = "/capa_salva/%s" % salva.stem
+
+        grupo_art = artistas.setdefault(art_k, {"artista": artista, "chave": art_k, "albuns": {}})
+        grupo_alb = grupo_art["albuns"].setdefault(alb_k, {
+            "artista": artista, "album": album, "art_k": art_k, "alb_k": alb_k,
+            "sem_album": alb_k == "desconhecido",
+            "capa": capa_url, "faixas": [], "_nomes": {},
+        })
+        grupo_alb["_nomes"][album] = grupo_alb["_nomes"].get(album, 0) + 1
+        if not grupo_alb["capa"] and capa_url:
+            grupo_alb["capa"] = capa_url
+        grupo_alb["faixas"].append({
+            "id": fid,
+            "titulo": (f.get("titulo") or fid).strip(),
+            "artista": artista,
+            "album": album,
+            "faixa": str(f.get("faixa") or ""),
+            "disco": str(f.get("disco") or ""),
+            "ano": str(f.get("ano") or ""),
+            "genero": str(f.get("genero") or ""),
+            "pl": pl,
+            "capa": capa_url,
+        })
+
+    saida = []
+    for art_k in sorted(artistas, key=lambda k: sem_acento(artistas[k]["artista"]).lower()):
+        g = artistas[art_k]
+        alb_list = []
+        for alb_k in sorted(
+            g["albuns"],
+            key=lambda k: (1 if g["albuns"][k]["sem_album"] else 0, sem_acento(_nome_album_display(g["albuns"][k]["_nomes"])).lower()),
+        ):
+            alb = g["albuns"][alb_k]
+            alb["album"] = _nome_album_display(alb.pop("_nomes"))
+            alb["faixas"].sort(key=lambda x: (
+                _numero_int(x.get("disco"), 1),
+                _numero_int(x.get("faixa"), 9999),
+                sem_acento(x["titulo"]).lower(),
+            ))
+            alb_list.append(alb)
+        if alb_list:
+            saida.append({"artista": g["artista"], "chave": art_k, "albuns": alb_list})
+    return saida
+
+
+def arquivo_album_cache(artista, album):
+    art = norm_busca(artista)
+    alb = chave_album(album)
+    if not art or not alb or alb == "desconhecido":
+        return None
+    return pasta_albuns_cache() / nome_chave_seguro(art, alb, ".json")
+
+
+def _palavras_significativas(texto):
+    stop = {"the", "of", "a", "an", "in", "on", "at", "to", "for", "and", "or", "de", "da", "do", "das", "dos", "e", "o"}
+    return [w for w in re.findall(r"[a-z0-9]+", sem_acento(texto).lower()) if len(w) >= 2 and w not in stop]
+
+
+def faixa_ja_existe(faixa_oficial, faixas_locais):
+    """Evita falsos verdes: prioriza titulo normalizado + versao; numero/disco so confirma titulo compativel."""
+    tit_of_raw = faixa_oficial.get("titulo") or ""
+    tit_of = sem_extras(tit_of_raw)
+    tit_of_base = base(tit_of_raw)
+    ver_of = tipos(tit_of_raw)
+    num_of = _numero_int(faixa_oficial.get("numero"), 0)
+    disco_of = _numero_int(faixa_oficial.get("disco"), 1)
+
+    # 1. Comparacao forte por titulo (normalizado, sem acento e respeitando live/acustico/remix)
+    melhor_loc = None
+    melhor_score = 0.0
+    for loc in faixas_locais:
+        tit_loc_raw = loc.get("titulo") or ""
+        tit_loc = sem_extras(tit_loc_raw)
+        tit_loc_base = base(tit_loc_raw)
+        ver_loc = tipos(tit_loc_raw)
+        sim_full = parecido(sem_acento(tit_of), sem_acento(tit_loc))
+        sim_base = parecido(sem_acento(tit_of_base), sem_acento(tit_loc_base))
+        if ver_of == ver_loc and sim_full >= 0.85 and sim_full > melhor_score:
+            melhor_score, melhor_loc = sim_full, loc
+        elif num_of and _numero_int(loc.get("faixa"), 0) == num_of:
+            disco_loc_raw = loc.get("disco")
+            disco_loc = _numero_int(disco_loc_raw, 0)
+            # Se o album oficial for disco > 1 e o local nao informar disco, exige match forte de titulo (passo 1)
+            disco_compativel = (disco_loc == disco_of) if disco_loc else (disco_of == 1)
+            if disco_compativel and max(sim_full, sim_base) >= 0.55 and sim_base > melhor_score:
+                melhor_score, melhor_loc = sim_base, loc
+    return melhor_loc
+
+
+def _itunes_buscar_faixas(cid, pais, alb_info, log):
+    lookup = pedir("https://itunes.apple.com/lookup",
+                   {"id": cid, "entity": "song", "country": pais, "limit": 200},
+                   1.2, "iTunes", log)
+    faixas_it = []
+    for item in lookup.get("results", []):
+        if item.get("wrapperType") != "track" or item.get("kind") != "song":
+            continue
+        dur_ms = item.get("trackTimeMillis") or 0
+        faixas_it.append({
+            "numero": int(item.get("trackNumber") or (len(faixas_it) + 1)),
+            "disco": int(item.get("discNumber") or 1),
+            "titulo": sem_extras(item.get("trackName") or ""),
+            "duracao": round(dur_ms / 1000) if dur_ms else 0,
+            "genero": (item.get("primaryGenreName") or alb_info.get("primaryGenreName") or "").strip(),
+        })
+    faixas_it.sort(key=lambda x: (x["disco"], x["numero"]))
+    return faixas_it
+
+
+def buscar_tracklist_album(artista, album, locais=None, forcar=False):
+    """Consulta tracklist oficial (iTunes Lookup principal, MusicBrainz fallback) com cache local."""
+    artista, album = (artista or "").strip(), (album or "").strip()
+    if not artista or not album or chave_album(album) == "desconhecido":
+        return {"fonte": "", "ano": "", "genero": "", "capa": "", "faixas": [], "sem_album": True}
+    arq_cache = arquivo_album_cache(artista, album)
+    if not forcar and arq_cache and arq_cache.exists():
+        try:
+            cache = json.loads(arq_cache.read_text(encoding="utf-8"))
+            if isinstance(cache, dict) and cache.get("cache_v") == CACHE_ALBUM_V and cache.get("faixas"):
+                return cache
+        except Exception:
+            pass
+
+    log = []
+    resultado = None
+    locais = locais or []
+    album_limpo = limpar_nome_album(album)
+    ed_alvo = edicao_album(album)
+    quer_deluxe = bool(re.search(r"\b(?:deluxe|expanded|anniversary|super deluxe|special edition)\b", album, re.I))
+    termo = ("%s %s" % (artista, album_limpo)).strip()
+    paises = ("US", "BR") if ed_alvo == "us" else (("GB", "US", "BR") if ed_alvo == "uk" else ("BR", "US"))
+
+    # 1. iTunes Search (album) -> iTunes Lookup (id -> song list)
+    for pais in paises:
+        dados = pedir("https://itunes.apple.com/search",
+                      {"term": termo, "entity": "album", "limit": 15, "country": pais},
+                      1.2, "iTunes", log)
+        candidatos_alb = []
+        for g in dados.get("results", []):
+            cid = g.get("collectionId")
+            if not cid:
+                continue
+            nome_alb = g.get("collectionName") or ""
+            nome_art = g.get("artistName") or ""
+            s_alb = parecido(sem_acento(album_limpo), sem_acento(limpar_nome_album(nome_alb)))
+            s_art = parecido(sem_acento(artista), sem_acento(nome_art))
+            if s_alb < 0.72 or s_art < 0.72:
+                continue
+            coletanea = bool(COLETANEA.search(nome_alb)) or g.get("collectionArtistName") == "Various Artists"
+            ed_cand = edicao_album(nome_alb)
+            ed_match = 1 if (ed_alvo and ed_cand == ed_alvo) else 0
+            ed_conflito = 1 if (ed_alvo and ed_cand and ed_cand != ed_alvo) else 0
+            eh_single = 1 if re.search(r" - (Single|EP)$", nome_alb) else 0
+            eh_deluxe = 1 if re.search(r"\b(?:deluxe|expanded|anniversary|super deluxe|special edition)\b", nome_alb, re.I) else 0
+            pen_deluxe = 0 if eh_deluxe == (1 if quer_deluxe else 0) else 1
+            data = (g.get("releaseDate") or "9999")[:10]
+            ordem = (coletanea, ed_conflito, -ed_match, eh_single, pen_deluxe, round(-(s_alb + s_art), 2), data)
+            candidatos_alb.append((ordem, g))
+        candidatos_alb.sort(key=lambda x: x[0])
+        if not candidatos_alb:
+            continue
+
+        # Em caso de empate/edicoes proximas (ex.: Aftermath US vs UK), desempata olhando quais faixas locais batem
+        topo_ref = candidatos_alb[0][0]
+        testar = [candidatos_alb[0][1]]
+        if locais and len(candidatos_alb) > 1:
+            for ord_c, g_c in candidatos_alb[1:4]:
+                if ord_c[:4] == topo_ref[:4] and abs(ord_c[5] - topo_ref[5]) <= 0.15:
+                    testar.append(g_c)
+        melhor_res = None
+        for alb_info in testar:
+            faixas_it = _itunes_buscar_faixas(alb_info["collectionId"], pais, alb_info, log)
+            if not faixas_it:
+                continue
+            hits = sum(1 for t in faixas_it if faixa_ja_existe(t, locais)) if locais else 0
+            arte = (alb_info.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
+            cand_res = (
+                -hits,
+                0 if (ed_alvo and edicao_album(alb_info.get("collectionName") or "") == ed_alvo) else 1,
+                {
+                    "cache_v": CACHE_ALBUM_V,
+                    "fonte": "iTunes",
+                    "cid": alb_info["collectionId"],
+                    "album": alb_info.get("collectionName") or album,
+                    "artista": alb_info.get("artistName") or artista,
+                    "ano": (alb_info.get("releaseDate") or "")[:4],
+                    "genero": (alb_info.get("primaryGenreName") or "").strip(),
+                    "capa": arte,
+                    "faixas": faixas_it,
+                },
+            )
+            if melhor_res is None or cand_res[:2] < melhor_res[:2]:
+                melhor_res = cand_res
+        if melhor_res:
+            resultado = melhor_res[2]
+            break
+
+    # 2. Fallback: MusicBrainz release-group -> release mais confiavel (Official + edicao/data)
+    if not resultado:
+        aspas = lambda s: '"' + s.replace("\\", " ").replace('"', " ") + '"'
+        q = "releasegroup:%s AND artist:%s" % (aspas(album_limpo), aspas(artista))
+        dados_mb = pedir("https://musicbrainz.org/ws/2/release-group",
+                         {"query": q, "fmt": "json", "limit": 8}, 1.1, "MusicBrainz", log)
+        grupos = list(dados_mb.get("release-groups", []))
+        grupos_filtrados = []
+        for rg in grupos:
+            s_alb = parecido(sem_acento(album_limpo), sem_acento(limpar_nome_album(rg.get("title") or "")))
+            nome_art = "".join(c.get("name", "") + c.get("joinphrase", "") for c in rg.get("artist-credit", []))
+            s_art = parecido(sem_acento(artista), sem_acento(nome_art))
+            if s_alb >= 0.72 and s_art >= 0.72:
+                coletanea = "Compilation" in (rg.get("secondary-types") or [])
+                grupos_filtrados.append(((coletanea, rg.get("primary-type") != "Album", -(s_alb + s_art)), rg))
+        grupos_filtrados.sort(key=lambda x: x[0])
+
+        pais_mb = {"us": "US", "uk": "GB", "jp": "JP", "br": "BR"}.get(ed_alvo, "")
+        for _, rg in grupos_filtrados[:2]:
+            rg_id = rg.get("id")
+            if not rg_id:
+                continue
+            det = pedir("https://musicbrainz.org/ws/2/release-group/%s" % rg_id,
+                        {"inc": "releases+genres+tags", "fmt": "json"}, 1.1, "MusicBrainz", log)
+            releases = list(det.get("releases") or [])
+            if not releases:
+                continue
+            releases.sort(key=lambda r: (
+                r.get("status") != "Official",
+                0 if (pais_mb and (r.get("country") or "").upper() == pais_mb) else 1,
+                r.get("date") or "9999",
+            ))
+            gen_mb = escolher_genero_mb(det.get("genres"), det.get("tags"))
+            melhor_mb = None
+            for rel in releases[:2]:
+                rel_id = rel.get("id")
+                if not rel_id:
+                    continue
+                rec = pedir("https://musicbrainz.org/ws/2/release/%s" % rel_id,
+                            {"inc": "recordings", "fmt": "json"}, 1.1, "MusicBrainz", log)
+                faixas_mb = []
+                for d_idx, disco in enumerate(rec.get("media", []), 1):
+                    for pos_idx, t in enumerate(disco.get("tracks", []), 1):
+                        dur_ms = t.get("length") or (t.get("recording") or {}).get("length") or 0
+                        num = _numero_int(t.get("position"), pos_idx)
+                        faixas_mb.append({
+                            "numero": num,
+                            "disco": d_idx,
+                            "titulo": sem_extras(t.get("title") or ""),
+                            "duracao": round(dur_ms / 1000) if dur_ms else 0,
+                            "genero": gen_mb,
+                        })
+                if not faixas_mb:
+                    continue
+                hits = sum(1 for t in faixas_mb if faixa_ja_existe(t, locais)) if locais else 0
+                cand_mb = (-hits, {
+                    "cache_v": CACHE_ALBUM_V,
+                    "fonte": "MusicBrainz",
+                    "album": rg.get("title") or album,
+                    "artista": artista,
+                    "ano": (rg.get("first-release-date") or "")[:4],
+                    "genero": gen_mb,
+                    "capa": "https://coverartarchive.org/release-group/%s/front-500" % rg_id,
+                    "faixas": faixas_mb,
+                })
+                if melhor_mb is None or cand_mb[0] < melhor_mb[0]:
+                    melhor_mb = cand_mb
+                if not locais or hits == len(locais):
+                    break
+            if melhor_mb:
+                resultado = melhor_mb[1]
+                break
+
+    if resultado and arq_cache:
+        try:
+            arq_cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = arq_cache.with_suffix(".tmp")
+            tmp.write_text(json.dumps(resultado, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, arq_cache)
+        except OSError:
+            pass
+    return resultado or {"fonte": "", "ano": "", "genero": "", "capa": "", "faixas": []}
+
+
+def buscar_no_youtube(consulta):
+    """Busca ate 5 resultados no YouTube via ytsearch5 (sem repetir updateYoutubeDL no Android)."""
+    alvo = "ytsearch5:" + consulta
+    if Ponte:
+        fn = getattr(Ponte, "buscar", None) or Ponte.listar
+        info = ler_json(fn(alvo))
+    else:
+        with yt_dlp.YoutubeDL(opcoes_ydl(extract_flat="in_playlist")) as y:
+            info = y.extract_info(alvo, download=False)
+    return [e for e in (info.get("entries") or []) if e and e.get("id")]
+
+
+def _duracao_compativel(dur, duracao_alvo):
+    if not duracao_alvo or not dur:
+        return True
+    if duracao_alvo >= 60:
+        min_d = max(duracao_alvo * 0.72, duracao_alvo - 45)
+    else:
+        min_d = duracao_alvo * 0.6
+    max_d = max(duracao_alvo + 65, duracao_alvo * 1.25)
+    if duracao_alvo < 420:
+        max_d = min(max_d, 600)
+    return min_d <= dur <= max_d
+
+
+def _titulo_youtube_confere(titulo_yt, titulo_alvo):
+    alvo_base = base(titulo_alvo)
+    alvo_n = norm_busca(alvo_base)
+    if not alvo_n:
+        return True
+    yt_limpo = limpar_titulo(titulo_yt)
+    yt_n = norm_busca(yt_limpo)
+    if len(alvo_n) >= 3 and alvo_n in yt_n:
+        return True
+    for parte in re.split(r"\s*[-–—|/]\s*", yt_limpo):
+        if parecido(sem_acento(alvo_base), sem_acento(base(parte))) >= 0.78:
+            return True
+    palavras_alvo = _palavras_significativas(alvo_base)
+    if palavras_alvo:
+        palavras_yt = set(_palavras_significativas(yt_limpo))
+        achadas = sum(1 for w in palavras_alvo if w in palavras_yt)
+        if len(palavras_alvo) == 1:
+            return achadas == 1
+        return (achadas / len(palavras_alvo)) >= 0.75
+    return parecido(sem_acento(alvo_base), sem_acento(yt_limpo)) >= 0.78
+
+
+def ranquear_videos(entradas, duracao_alvo, titulo_alvo="", artista_alvo="", vids_usados=None):
+    """Filtra por titulo, artista, duracao e tipo de video; devolve lista ordenada do melhor para o pior."""
+    vids_usados = vids_usados or set()
+    quer_versao = pedida(titulo_alvo)
+    quer_inst = bool(re.search(r"\binstrumental\b", titulo_alvo or "", re.I))
+    art_n = norm_busca(artista_alvo)
+    art_palavras = _palavras_significativas(artista_alvo)
+    ranqueados = []
+
+    for e in entradas:
+        vid = e.get("id")
+        if not vid or vid in vids_usados:
+            continue
+        tit = e.get("title") or ""
+        canal = e.get("channel") or e.get("uploader") or ""
+        canal_limpo = re.sub(r"\s*-\s*Topic$", "", canal, flags=re.I)
+        dur = e.get("duration")
+
+        # 1. Rejeicoes imediatas: albuns completos, playlists, compilacoes, previews/tutoriais
+        if re.search(r"\b(full album|[aá]lbum completo|playlist|compilation|mixtape|megamix|non[- ]?stop|"
+                     r"1 hour|2 hours|3 hours|todos os sucessos|karaoke|reaction|tutorial|lesson|"
+                     r"drum cover|guitar cover|piano cover|bass cover)\b", tit, re.I):
+            continue
+
+        # 2. Exige correspondencia real de titulo com a faixa buscada
+        if titulo_alvo and not _titulo_youtube_confere(tit, titulo_alvo):
+            continue
+
+        # 3. Filtro rigoroso de duracao (quando duration=None, rejeita termos suspeitos e penaliza forte)
+        pen = 0
+        if duracao_alvo:
+            if dur is None or dur == 0:
+                if re.search(r"\b(extended|long version|10\s*min|full|compilation|medley|mix)\b", tit, re.I):
+                    continue
+                pen += 65
+            else:
+                if not _duracao_compativel(dur, duracao_alvo):
+                    continue
+                pen += abs(dur - duracao_alvo)
+        else:
+            pen += 25
+
+        # 4. Verifica artista no titulo ou canal (bonus para Topic oficial, penalidade se artista diferente)
+        if art_n:
+            texto_art = norm_busca(tit + " " + canal_limpo)
+            palavras_ctx = set(_palavras_significativas(tit + " " + canal_limpo))
+            bate_art = (
+                (len(art_n) >= 3 and art_n in texto_art)
+                or (art_palavras and (sum(1 for w in art_palavras if w in palavras_ctx) / len(art_palavras)) >= 0.75)
+                or parecido(sem_acento(artista_alvo), sem_acento(canal_limpo)) >= 0.75
+            )
+            if bate_art:
+                if re.search(r"\s-\sTopic$", canal, re.I):
+                    pen -= 15
+            else:
+                pen += 75
+
+        # 5. Penaliza versoes nao pedidas (ao vivo, acustico, remix, cover, slowed, instrumental)
+        tem_v = tipos(tit)
+        for tv in ("live", "acustico", "remix"):
+            if tv in tem_v and tv not in quer_versao:
+                pen += 55
+        if re.search(r"\b(cover|slowed|reverb|nightcore|8d|bass boosted)\b", tit, re.I):
+            pen += 90
+        if not quer_inst and re.search(r"\binstrumental\b", tit, re.I):
+            pen += 90
+        if re.search(r"\b(lyric|lyrics|letra)\b", tit, re.I):
+            pen += 5
+
+        ranqueados.append((pen, e))
+
+    ranqueados.sort(key=lambda x: x[0])
+    return [e for _, e in ranqueados]
+
+
+def escolher_melhor_video(entradas, duracao_alvo, titulo_alvo="", artista_alvo="", vids_usados=None):
+    """Devolve o melhor resultado do YouTube para a faixa faltante, ou None."""
+    lista = ranquear_videos(entradas, duracao_alvo, titulo_alvo, artista_alvo, vids_usados)
+    return lista[0] if lista else None
+
+
+def processar_faltantes(artista, album, ano, genero, capa_url, alvos, cancelado):
+    """Baixa as faixas douradas selecionadas e manda direto para revisao com borda laranja."""
+    prontas, falhas, vids_usados, comeco = {}, [], set(), time.time()
+    pasta = TRABALHO / limpar_nome("galeria_" + nome_chave_seguro(norm_busca(artista), norm_busca(album), ""))
+    pasta.mkdir(parents=True, exist_ok=True)
+    marcar(cancelado, msg="Buscando faixas faltantes de %s..." % album, faixas=[], falhas=falhas,
+           zip="", aviso="", total=len(alvos), duracao="", pasta=pasta, nome=album)
+    try:
+        for i, alvo in enumerate(alvos, 1):
+            if cancelado.is_set():
+                return
+            tit_alvo = (alvo.get("titulo") or "").strip()
+            dur_alvo = _numero_int(alvo.get("duracao"), 0)
+            num_alvo = str(alvo.get("numero") or "")
+            disco_alvo = str(_numero_int(alvo.get("disco"), 1))
+            gen_alvo = (alvo.get("genero") or genero or "").strip()
+            consulta = "%s - %s" % (artista, tit_alvo)
+            marcar(cancelado, msg="Buscando no YouTube (%d/%d): %s" % (i, len(alvos), tit_alvo))
+            try:
+                entradas = buscar_no_youtube(consulta)
+                candidatos_yt = ranquear_videos(entradas, dur_alvo, tit_alvo, artista, vids_usados)
+                if not candidatos_yt:
+                    falhas.append("%s: nenhum vídeo compatível encontrado." % tit_alvo)
+                    continue
+
+                escolhido, info = None, None
+                ultimo_erro = ""
+                for cand in candidatos_yt[:3]:
+                    if cancelado.is_set():
+                        return
+                    vid = cand["id"]
+                    audio = pasta / (vid + ".m4a")
+                    # Se --flat-playlist omitiu duration, confere a duracao real antes de baixar o arquivo
+                    if dur_alvo and not cand.get("duration") and not audio.exists():
+                        try:
+                            meta = obter_video(vid, pasta, False) or {}
+                            dur_real = meta.get("duration")
+                            if dur_real and not _duracao_compativel(dur_real, dur_alvo):
+                                ultimo_erro = "duração real incompatível (%ds)" % int(dur_real)
+                                continue
+                        except Exception as e_meta:
+                            ultimo_erro = resumo_erro(e_meta)
+                            continue
+                    marcar(cancelado, msg="Baixando (%d/%d): %s" % (i, len(alvos), cand.get("title") or tit_alvo))
+                    try:
+                        info_cand = baixar_audio(vid, pasta, audio, cancelado) if not audio.exists() else {"title": cand.get("title") or tit_alvo}
+                        if cancelado.is_set():
+                            return
+                        if audio.exists():
+                            escolhido, info = cand, (info_cand or {})
+                            break
+                        ultimo_erro = "arquivo M4A não foi criado"
+                    except Exception as e_dl:
+                        ultimo_erro = resumo_erro(e_dl)
+
+                if not escolhido:
+                    falhas.append("%s: %s" % (tit_alvo, ultimo_erro or "nenhum vídeo pôde ser baixado."))
+                    continue
+
+                vid = escolhido["id"]
+                vids_usados.add(vid)
+                destino_capa = pasta / (vid + ".jpg")
+                tem_capa, origem_capa = False, ""
+                if aplicar_capa_salva(artista, album, destino_capa):
+                    tem_capa, origem_capa = True, "cache"
+                else:
+                    urls_c = [u for u in (capa_url, info.get("thumbnail") or "", "https://i.ytimg.com/vi/%s/hqdefault.jpg" % vid) if u]
+                    tem_capa = baixar_capa(urls_c, destino_capa)
+                f = {
+                    "id": vid, "v": VERSAO,
+                    "titulo": tit_alvo, "artista": artista, "album": album,
+                    "faixa": num_alvo, "disco": disco_alvo, "ano": ano, "genero": gen_alvo,
+                    "incluir": True,
+                    "certo": False,  # obrigatorio revisar com borda laranja
+                    "capa": tem_capa,
+                    "capa_origem": origem_capa,
+                    "capa_t": int(time.time() * 1000) if tem_capa else 0,
+                    "original": info.get("title") or escolhido.get("title") or consulta,
+                    "canal": info.get("uploader") or escolhido.get("uploader") or "",
+                    "log": ["baixado pela galeria (filtro duracao=%ds)" % dur_alvo],
+                }
+                (pasta / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
+                publicar(cancelado, prontas, i, f)
+            except Exception as e:
+                falhas.append("%s: %s" % (tit_alvo, resumo_erro(e)))
+        if cancelado.is_set():
+            return
+        if not prontas:
+            marcar(cancelado, fase="erro", msg="Nenhuma faixa faltante pôde ser baixada.")
+            return
+        minutos, segundos = divmod(int(time.time() - comeco), 60)
+        marcar(cancelado, fase="revisar", msg="", duracao="%d min %02d s" % (minutos, segundos))
+    except Exception as e:
+        marcar(cancelado, fase="erro", msg=resumo_erro(e))
+
+
 PAGINA = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 {% if e.fase == 'baixando' %}<meta http-equiv=refresh content=3>{% endif %}<title>autoipod</title>
@@ -789,7 +1533,7 @@ input[type=text],input[type=url],button{width:100%;margin:3px 0}.f{border:1px so
 .d{border-color:#d80;border-width:3px}img{width:90px}.p{display:flex;gap:8px;margin:6px 0}.p img{width:48px;height:48px}select,input[type=number]{font-size:16px;padding:8px}
 a.b{display:block;border:1px solid #888;border-radius:6px;padding:8px;text-align:center;margin:6px 0;color:inherit;text-decoration:none}
 .topo{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
-.capa-box{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.capa-box{display:flex;flex-direction:column;align-items:center;gap:6px;flex:0 0 auto}
 .topo img{width:90px;height:90px;object-fit:cover;border-radius:6px;display:block}
 .sem-capa{width:90px;height:90px;border:1px dashed #999;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#777;text-align:center;box-sizing:border-box}
 a.g{display:inline-flex;align-items:center;gap:4px;border:1px solid #888;border-radius:6px;padding:6px 10px;color:inherit;text-decoration:none;font-size:14px;white-space:nowrap}
@@ -815,12 +1559,29 @@ label.btn-upload input[type=file]{position:absolute;width:1px;height:1px;opacity
 .crop-acoes{width:min(88vw,340px);display:flex;gap:8px}
 .crop-acoes button{flex:1;margin:0;border-radius:6px;border:1px solid #888;font-size:15px}
 #crop-aplicar{background:#d80;border-color:#d80;color:#000;font-weight:bold}
-#crop-cancelar{background:#333;color:#fff}</style>
+#crop-cancelar{background:#333;color:#fff}
+.capa-wrap{position:relative;width:90px;height:90px;margin:6px 8px 6px 8px;overflow:visible}
+.x-excluido{display:none;position:absolute;inset:-8px;width:calc(100% + 16px);height:calc(100% + 16px);pointer-events:none;z-index:4;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45))}
+.f.excluida{background:rgba(229,37,33,.04)}
+.f.excluida .x-excluido{display:block}
+.f.excluida .capa-wrap img,.f.excluida .sem-capa{opacity:.4;filter:grayscale(.7)}
+.incluir-top{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:8px;padding-top:8px;text-align:center;font-size:13px;line-height:1.15;font-weight:bold;cursor:pointer;user-select:none}
+.incluir-top input.chk-incluir{width:32px;height:32px;margin:0;accent-color:#1b8a3b;cursor:pointer}
+.galeria{margin-top:14px}
+.galeria h3{margin:10px 0 6px}
+.galeria details{border:1px solid #999;border-radius:8px;padding:6px 8px;margin:8px 0}
+.galeria summary{font-weight:bold;font-size:15px;cursor:pointer;padding:4px 0}
+.alb-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px}
+a.alb-card{display:flex;flex-direction:column;gap:4px;border:1px solid #888;border-radius:6px;padding:6px;color:inherit;text-decoration:none;min-width:0;box-sizing:border-box}
+.alb-card img{width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:4px;display:block}
+.alb-sem{width:100%;aspect-ratio:1/1;border:1px dashed #999;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#777;text-align:center;padding:4px;box-sizing:border-box}
+.alb-card b{font-size:13px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.alb-card small{font-size:11px;opacity:.75}</style>
 <h1>autoipod</h1>
 {% if e.fase == 'baixando' %}<p>{{e.msg}}</p><p>Baixando em segundo plano...</p>
 <form method=post action=/cancelar><button>Cancelar download</button></form>
 {% if e.faixas %}<p>Concluídas: {{e.faixas|length}} de {{e.total}}</p>
-{% for f in e.faixas|reverse %}<div class=p>{% if f.capa %}<img src="/capa/{{f.id}}{{'?t=' ~ f.capa_t if f.capa_t else ''}}">{% endif %}
+{% for f in e.faixas|reverse %}<div class=p>{% if f.capa %}<img src="/capa/{{f.id}}{{'?t=' ~ f.get('capa_t') if f.get('capa_t') else ''}}">{% endif %}
 <span><b>{{f.titulo}}</b><br>{{f.artista}} · {{f.album}}</span></div>{% endfor %}{% endif %}{% endif %}
 {% if e.aviso %}<p><small>{{e.aviso}}</small></p>{% endif %}
 {% if e.fase == 'erro' %}<p><b>Erro:</b> {{e.msg}}</p>{% endif %}
@@ -829,16 +1590,30 @@ label.btn-upload input[type=file]{position:absolute;width:1px;height:1px;opacity
 {% if e.fase in ('parado','erro','pronto') %}<a class=b href=/config>⚙️ Configurações</a>{% endif %}
 {% if e.fase in ('parado','erro','pronto') or (e.fase == 'revisar' and request.args.get('url')) %}<form method=post action=/baixar>
 <input type=url name=url value="{{request.args.get('url','')}}" placeholder="Cole o link da playlist" required><button>Baixar</button></form>{% endif %}
+{% if e.fase in ('parado','erro','pronto') %}<div class="galeria">
+<h3>📚 Minha Biblioteca</h3>
+<p id="msg-galeria" style="display:none;font-size:13px"><small>Abrindo álbum e verificando faixas...</small></p>
+{% if biblioteca %}{% for art in biblioteca %}<details><summary>{{art.artista}} ({{art.albuns|length}} {% if art.albuns|length == 1 %}álbum{% else %}álbuns{% endif %})</summary>
+<div class="alb-grid">{% for alb in art.albuns %}
+<a class="alb-card" href="/album?artista={{alb.artista|urlencode}}&album={{alb.album|urlencode}}" onclick="var m=document.getElementById('msg-galeria');if(m)m.style.display='block'">
+{% if alb.capa %}<img src="{{alb.capa}}" alt="{{alb.album}}" loading="lazy">{% else %}<div class="alb-sem">Sem capa</div>{% endif %}
+<b>{{"Álbum não identificado" if alb.sem_album else alb.album}}</b><small>{{alb.faixas|length}} {% if alb.faixas|length == 1 %}música{% else %}músicas{% endif %}</small></a>
+{% endfor %}</div></details>{% endfor %}{% else %}<p><small>Nenhuma música baixada ainda. Cole um link acima para começar.</small></p>{% endif %}
+</div>{% endif %}
 {% if e.fase == 'revisar' %}<form method=post action=/voltar><button>← Voltar / Nova playlist</button></form>
 <p>Confira os dados. Borda laranja = sem certeza.</p>{% if e.duracao %}<p><small>Concluído em {{e.duracao}}</small></p>{% endif %}<form method=post action=/zip>
-{% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}" data-vid="{{f.id}}">
+{% for f in e.faixas %}<div class="f {{'' if f.certo else 'd'}}{{'' if f.get('incluir', True) else ' excluida'}}" data-vid="{{f.id}}">
 <div class="topo">
 <div class="capa-box">
-<img id="capa-{{f.id}}" {% if f.capa %}src="/capa/{{f.id}}{{'?t=' ~ f.capa_t if f.capa_t else ''}}"{% endif %} alt="Capa" style="{{'' if f.capa else 'display:none'}}">
+<div class="capa-wrap">
+<img id="capa-{{f.id}}" {% if f.capa %}src="/capa/{{f.id}}{{'?t=' ~ f.get('capa_t') if f.get('capa_t') else ''}}"{% endif %} alt="Capa" style="{{'' if f.capa else 'display:none'}}">
 {% if not f.capa %}<div id="semcapa-{{f.id}}" class="sem-capa">Sem capa</div>{% endif %}
+<svg class="x-excluido" viewBox="0 0 100 100" aria-hidden="true"><line x1="10" y1="10" x2="90" y2="90" stroke="rgba(255,255,255,.9)" stroke-width="16" stroke-linecap="round"/><line x1="90" y1="10" x2="10" y2="90" stroke="rgba(255,255,255,.9)" stroke-width="16" stroke-linecap="round"/><line x1="10" y1="10" x2="90" y2="90" stroke="#e52521" stroke-width="11" stroke-linecap="round"/><line x1="90" y1="10" x2="10" y2="90" stroke="#e52521" stroke-width="11" stroke-linecap="round"/></svg>
+</div>
 <button type="button" class="btn-mini" data-acao="painel" data-vid="{{f.id}}">✏️ Trocar capa</button>
 </div>
-<a class="g {{'' if f.certo else 'duv'}}" id="google-{{f.id}}" href="https://www.google.com/search?q={{ (f.titulo + ' ' + f.artista + ' album') | urlencode }}">🔍 Google</a>
+<label class="incluir-top"><span>Incluir música</span><input type="checkbox" class="chk-incluir" name="usar{{loop.index0}}" data-vid="{{f.id}}" {% if f.get('incluir', True) %}checked{% endif %}></label>
+<a class="g {{'' if f.certo else 'duv'}}" id="google-{{f.id}}" href="https://www.google.com/search?q={{ (f.get('titulo','') + ' ' + f.get('artista','') + ' album') | urlencode }}">🔍 Google</a>
 </div>
 <div id="painel-capa-{{f.id}}" class="painel-capa" style="display:none">
 <div class="busca-row">
@@ -851,9 +1626,8 @@ label.btn-upload input[type=file]{position:absolute;width:1px;height:1px;opacity
 </div>
 <p><small>No YouTube: {{f.original}}</small></p>
 <audio controls preload="none" src="/audio/{{f.id}}" style="width:100%;margin:6px 0"></audio>
-<label><input type=checkbox name="usar{{loop.index0}}" checked> incluir</label>
-{% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('faixa','Nº da faixa'),('ano','Ano')] %}
-<div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f[k]}}" {% if k in ('titulo','artista') %}data-google="{{f.id}}"{% endif %}></div>{% endfor %}
+{% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('genero','Gênero'),('faixa','Nº da faixa'),('ano','Ano')] %}
+<div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f.get(k, '')}}" {% if k in ('titulo','artista') %}data-google="{{f.id}}"{% endif %}></div>{% endfor %}
 </div>{% endfor %}<button>Gerar ZIP</button></form>
 <div id="crop-modal" role="dialog" aria-modal="true" aria-label="Recortar capa">
 <h3>Recortar capa (1:1)</h3>
@@ -940,6 +1714,13 @@ document.addEventListener('play',function(ev){document.querySelectorAll('audio')
     }).finally(function(){if(btn){btn.disabled=false;btn.textContent='Buscar capas';}});
   }
 
+  document.addEventListener('change',function(ev){
+    var chk=ev.target;
+    if(chk.classList&&chk.classList.contains('chk-incluir')){
+      var card=chk.closest('.f');
+      if(card)card.classList.toggle('excluida',!chk.checked);
+    }
+  });
   document.addEventListener('click',function(ev){
     var b=ev.target.closest('button[data-acao]');
     if(!b)return;
@@ -1107,6 +1888,101 @@ label{display:block;margin-top:16px}</style>
 </html>"""
 
 
+PAGINA_ALBUM = """<!doctype html><html lang=pt-BR><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>{{"Álbum não identificado" if sem_album else alb.album}}</title>
+<style>body{font-family:sans-serif;margin:16px;max-width:600px}button,a.b{font-size:16px;padding:8px;box-sizing:border-box;width:100%;margin:4px 0}
+a.b{display:block;border:1px solid #888;border-radius:6px;text-align:center;color:inherit;text-decoration:none}
+a.b.mini{font-size:13px;padding:6px;opacity:.85}
+.alb-head{display:flex;gap:12px;align-items:center;margin:12px 0}
+.alb-head img{width:90px;height:90px;object-fit:cover;border-radius:8px;flex:0 0 auto}
+.alb-head .sem{width:90px;height:90px;border:1px dashed #999;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#777;flex:0 0 auto;text-align:center;padding:4px;box-sizing:border-box}
+.legenda{display:flex;gap:12px;font-size:13px;margin:8px 0}
+.legenda span{display:inline-flex;align-items:center;gap:4px}
+.dot{width:12px;height:12px;border-radius:3px;display:inline-block}
+.dot.v{background:#1b8a3b}.dot.d{background:#d4a017}
+.track{display:flex;align-items:center;gap:10px;padding:10px 8px;border-radius:6px;margin:6px 0;border:2px solid #888;box-sizing:border-box}
+label.track{cursor:pointer}
+.track.verde{border-color:#1b8a3b;background:rgba(27,138,59,.12)}
+.track.dourado{border-color:#d4a017;background:rgba(212,160,23,.14)}
+.track input[type=checkbox]{width:24px;height:24px;margin:0;flex:0 0 auto;accent-color:#d4a017}
+.track .info{flex:1;min-width:0}
+.track .info b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track .info small{font-size:12px;opacity:.8}
+.acoes-topo{display:flex;gap:6px;margin:8px 0}
+.acoes-topo button{flex:1;font-size:14px}
+button.btn-ouro{background:#d4a017;border:1px solid #a87e0e;color:#000;font-weight:bold;border-radius:6px;padding:10px;cursor:pointer}
+button.btn-ouro:disabled{opacity:.65}
+.aviso-alb{border:1px solid #d80;background:rgba(216,136,0,.12);border-radius:6px;padding:8px;font-size:14px;margin:8px 0}</style>
+<a class=b href=/>← Voltar para Biblioteca</a>
+<div class="alb-head">
+{% if capa %}<img src="{{capa}}" alt="{{alb.album}}">{% else %}<div class="sem">Sem capa</div>{% endif %}
+<div style="min-width:0"><h2 style="margin:0 0 4px">{{"Álbum não identificado" if sem_album else alb.album}}</h2><div>{{alb.artista}}</div>
+<small>{{tem_n}} de {{faixas|length}} no aparelho{% if fonte %} · {{fonte}}{% endif %}</small></div>
+</div>
+{% if not sem_album %}<a class="b mini" href="/album?artista={{alb.artista|urlencode}}&album={{alb.album|urlencode}}&atualizar=1">↻ Atualizar lista do álbum</a>{% endif %}
+<div class="aviso-alb" id="aviso-alb" style="{{'' if aviso else 'display:none'}}">{{aviso}}</div>
+{% if sem_album %}<p><small>Essas músicas ainda não têm um álbum identificado. Defina o nome do álbum na tela de revisão para consultar a tracklist completa.</small></p>{% endif %}
+<div class="legenda"><span><i class="dot v"></i> Já baixada</span><span><i class="dot d"></i> Faltando</span></div>
+{% if faltam_n > 0 %}
+<form method=post action=/baixar_faltantes id="form-faltantes">
+<input type=hidden name=artista value="{{alb.artista}}">
+<input type=hidden name=album value="{{alb.album}}">
+<input type=hidden name=ano value="{{ano}}">
+<input type=hidden name=genero value="{{genero}}">
+<input type=hidden name=capa value="{{capa_remota}}">
+<div class="acoes-topo">
+<button type="button" onclick="document.querySelectorAll('.chk-falta').forEach(function(c){c.checked=true})">Marcar todas faltantes</button>
+<button type="button" onclick="document.querySelectorAll('.chk-falta').forEach(function(c){c.checked=false})">Desmarcar</button>
+</div>
+{% for t in faixas %}
+{% if t.presente %}
+<div class="track verde">
+<span style="width:24px;text-align:center;font-weight:bold;color:#1b8a3b">✓</span>
+<div class="info"><b>{% if multi_disco and t.disco %}D{{t.disco}}-{% endif %}{{t.numero}}. {{t.titulo}}</b>
+<small>No aparelho{% if t.duracao %} · {{t.duracao_fmt}}{% endif %}</small></div>
+</div>
+{% else %}
+<label class="track dourado">
+<input type="checkbox" class="chk-falta" name="faixa" value="{{t.payload}}" checked>
+<div class="info"><b>{% if multi_disco and t.disco %}D{{t.disco}}-{% endif %}{{t.numero}}. {{t.titulo}}</b>
+<small>Faltando{% if t.duracao %} · {{t.duracao_fmt}}{% endif %}</small></div>
+</label>
+{% endif %}
+{% endfor %}
+<button class="btn-ouro" id="btn-baixar-falt">⬇ Baixar faixas selecionadas</button>
+</form>
+<script>
+(function(){
+  var form=document.getElementById('form-faltantes'),btn=document.getElementById('btn-baixar-falt'),av=document.getElementById('aviso-alb');
+  if(!form)return;
+  form.addEventListener('submit',function(ev){
+    var marcadas=form.querySelectorAll('.chk-falta:checked').length;
+    if(!marcadas){
+      ev.preventDefault();
+      if(av){av.textContent='Selecione pelo menos uma faixa faltante para baixar.';av.style.display='block';}
+      return;
+    }
+    if(btn){btn.disabled=true;btn.textContent='Iniciando download...';}
+  });
+})();
+</script>
+{% else %}
+{% for t in faixas %}
+<div class="track verde"><span style="width:24px;text-align:center;font-weight:bold;color:#1b8a3b">✓</span>
+<div class="info"><b>{% if multi_disco and t.disco %}D{{t.disco}}-{% endif %}{{t.numero}}. {{t.titulo}}</b><small>No aparelho{% if t.duracao %} · {{t.duracao_fmt}}{% endif %}</small></div></div>
+{% endfor %}
+{% if not sem_album and not fonte %}<p><small>Não foi possível consultar a lista completa deste álbum agora. Exibindo apenas as faixas locais.</small></p>{% endif %}
+{% endif %}
+{% if extras_locais %}
+<h3 style="margin:14px 0 6px;font-size:15px">Outras faixas no aparelho</h3>
+{% for loc in extras_locais %}
+<div class="track verde"><span style="width:24px;text-align:center;font-weight:bold;color:#1b8a3b">✓</span>
+<div class="info"><b>{% if loc.faixa %}{{loc.faixa}}. {% endif %}{{loc.titulo}}</b><small>No aparelho (fora da lista consultada)</small></div></div>
+{% endfor %}
+{% endif %}
+</html>"""
+
+
 @app.before_request
 def so_local():
     if request.host.split(":")[0] not in ("127.0.0.1", "localhost"):
@@ -1118,7 +1994,8 @@ def so_local():
 
 @app.get("/")
 def inicio():
-    return render_template_string(PAGINA, e=estado)
+    bib = escanear_biblioteca() if estado["fase"] in ("parado", "erro", "pronto") else []
+    return render_template_string(PAGINA, e=estado, biblioteca=bib)
 
 
 @app.post("/baixar")
@@ -1269,8 +2146,139 @@ def atualizar_capa(vid):
         f["capa"] = True
         f["capa_origem"] = origem
         f["capa_t"] = ts
-        (estado["pasta"] / (vid + ".json")).write_text(json.dumps(f))
+        (estado["pasta"] / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
     return jsonify({"ok": True, "capa": "/capa/%s?t=%d" % (vid, ts), "salva_cache": salva_cache})
+
+
+@app.get("/capa_local/<pl>/<vid>")
+def capa_local(pl, vid):
+    if not pl or pl in (".", "..") or "/" in pl or "\\" in pl or "\x00" in pl:
+        abort(404)
+    if not re.fullmatch(r"[\w-]+", vid):
+        abort(404)
+    base_dir = TRABALHO.resolve()
+    arq = (base_dir / pl / (vid + ".jpg")).resolve()
+    if arq.parent.parent != base_dir or not arq.exists():
+        abort(404)
+    return arq.read_bytes(), 200, {"Content-Type": "image/jpeg", "Cache-Control": "no-cache"}
+
+
+@app.get("/album")
+def ver_album():
+    artista = (request.args.get("artista") or "").strip()
+    album = (request.args.get("album") or "").strip()
+    if not artista or not album:
+        return redirect("/")
+    forcar = request.args.get("atualizar") == "1"
+    aviso = "Selecione pelo menos uma faixa faltante para baixar." if request.args.get("aviso") == "1" else ""
+
+    art_k, alb_k = norm_busca(artista), chave_album(album)
+    sem_album = alb_k == "desconhecido"
+    locais, capa_loc = [], ""
+    for a in escanear_biblioteca():
+        if a["chave"] == art_k:
+            for al in a["albuns"]:
+                if al["alb_k"] == alb_k:
+                    locais = al["faixas"]
+                    capa_loc = al["capa"]
+                    artista = al["artista"]
+                    album = al["album"]
+                    break
+
+    oficial = ({"fonte": "", "ano": "", "genero": "", "capa": "", "faixas": []}
+               if sem_album else buscar_tracklist_album(artista, album, locais=locais, forcar=forcar))
+    faixas_view = []
+    usados_loc = set()
+    discos_vistos = set()
+    for t in oficial.get("faixas") or []:
+        match = faixa_ja_existe(t, locais)
+        if match:
+            usados_loc.add(match["id"])
+        dur = _numero_int(t.get("duracao"), 0)
+        disco = _numero_int(t.get("disco"), 1)
+        discos_vistos.add(disco)
+        dur_fmt = "%d:%02d" % divmod(dur, 60) if dur else ""
+        payload = json.dumps({
+            "numero": t.get("numero") or "",
+            "disco": disco,
+            "titulo": t.get("titulo") or "",
+            "duracao": dur,
+            "genero": t.get("genero") or oficial.get("genero") or "",
+        }, ensure_ascii=False)
+        faixas_view.append({
+            "numero": t.get("numero") or "",
+            "disco": disco,
+            "titulo": t.get("titulo") or "",
+            "duracao": dur,
+            "duracao_fmt": dur_fmt,
+            "presente": bool(match),
+            "payload": payload,
+        })
+
+    extras_locais = []
+    if not faixas_view:
+        for idx, loc in enumerate(locais, 1):
+            disco = _numero_int(loc.get("disco"), 1)
+            discos_vistos.add(disco)
+            faixas_view.append({
+                "numero": loc.get("faixa") or idx,
+                "disco": disco,
+                "titulo": loc.get("titulo") or "",
+                "duracao": 0,
+                "duracao_fmt": "",
+                "presente": True,
+                "payload": "",
+            })
+    else:
+        extras_locais = [loc for loc in locais if loc["id"] not in usados_loc]
+
+    tem_n = sum(1 for x in faixas_view if x["presente"])
+    faltam_n = sum(1 for x in faixas_view if not x["presente"])
+    alb_obj = {"artista": artista, "album": album}
+    capa_exibir = capa_loc or oficial.get("capa") or ""
+    return render_template_string(
+        PAGINA_ALBUM, alb=alb_obj, faixas=faixas_view, extras_locais=extras_locais,
+        tem_n=tem_n, faltam_n=faltam_n, multi_disco=len(discos_vistos) > 1,
+        sem_album=sem_album, aviso=aviso,
+        fonte=oficial.get("fonte") or "", ano=oficial.get("ano") or "",
+        genero=oficial.get("genero") or "", capa=capa_exibir,
+        capa_remota=oficial.get("capa") or "",
+    )
+
+
+@app.post("/baixar_faltantes")
+def baixar_faltantes():
+    artista = (request.form.get("artista") or "").strip()
+    album = (request.form.get("album") or "").strip()
+    ano = (request.form.get("ano") or "").strip()
+    genero = (request.form.get("genero") or "").strip()
+    capa_url = (request.form.get("capa") or "").strip()
+    if capa_url and not url_capa_permitida(capa_url):
+        capa_url = ""
+    raw_list = request.form.getlist("faixa")
+    alvos = []
+    for raw in raw_list:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("titulo"):
+                alvos.append(obj)
+        except Exception:
+            continue
+    if not artista or not album:
+        return redirect("/")
+    if not alvos:
+        return redirect("/album?artista=%s&album=%s&aviso=1" % (quote(artista, safe=""), quote(album, safe="")))
+    global cancelamento
+    with trava:
+        if estado["fase"] != "baixando":
+            estado["fase"] = "baixando"
+            cancelamento = threading.Event()
+            threading.Thread(
+                target=processar_faltantes,
+                args=(artista, album, ano, genero, capa_url, alvos, cancelamento),
+                daemon=True,
+            ).start()
+    return redirect("/")
 
 
 @app.get("/audio/<vid>")
@@ -1312,11 +2320,15 @@ def zipar():
         return redirect("/")
     escolhidas = []
     for i, f in enumerate(estado["faixas"]):
-        for k in ("titulo", "artista", "album", "faixa", "ano"):
-            f[k] = request.form.get("%s_%s" % (k, f["id"]), f[k]).strip()
-        (estado["pasta"] / (f["id"] + ".json")).write_text(json.dumps(f))
-        if "usar%d" % i in request.form:
+        for k in ("titulo", "artista", "album", "genero", "faixa", "ano"):
+            f[k] = request.form.get("%s_%s" % (k, f["id"]), f.get(k, "")).strip()
+        f["incluir"] = ("usar%d" % i) in request.form
+        (estado["pasta"] / (f["id"] + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
+        if f["incluir"]:
             escolhidas.append(f)
+    if not escolhidas:
+        estado.update(aviso="Marque pelo menos uma música em \"Incluir música\" para gerar o ZIP.")
+        return redirect("/")
     try:
         onde, aviso = exportar(estado["pasta"], estado["nome"], escolhidas)
         estado.update(fase="pronto", zip=onde, aviso=aviso)
