@@ -58,13 +58,28 @@ def ler_config():
     return cfg
 
 
+def salvar_json_atomico(destino, dados, indent=None):
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    texto = json.dumps(dados, ensure_ascii=False, indent=indent)
+    fd, tmp_nome = tempfile.mkstemp(prefix="json-", suffix=".tmp", dir=str(destino.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as saida:
+            saida.write(texto)
+            saida.flush()
+            os.fsync(saida.fileno())
+        os.replace(tmp_nome, destino)
+    except Exception:
+        try:
+            os.unlink(tmp_nome)
+        except OSError:
+            pass
+        raise
+
+
 def salvar_config(**mudancas):
     cfg = {**ler_config(), **mudancas}
-    destino = arquivo_config()
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    temp = destino.with_suffix(".tmp")
-    temp.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
-    os.replace(temp, destino)
+    salvar_json_atomico(arquivo_config(), cfg)
 
 
 def pasta_capas_salvas():
@@ -490,12 +505,16 @@ def buscar_mb(titulo, artista, duracao, log):
             coletanea = bool(secundarios) or bool(COLETANEA.search(album)) or bool(re.search(r"\binstrumentals?\b", album, re.I))
             data = rel.get("date") or "9999"
             midias = rel.get("media") or []
-            faixa = midias[0]["track"][0].get("number", "") if midias and midias[0].get("track") else ""
+            prim_midia = midias[0] if midias and isinstance(midias[0], dict) else {}
+            trilhas_midia = prim_midia.get("track") or []
+            faixa = trilhas_midia[0].get("number", "") if trilhas_midia and isinstance(trilhas_midia[0], dict) else ""
+            disco_pos = str(prim_midia.get("position") or "")
+            disco = disco_pos if disco_pos.isdigit() and int(disco_pos) > 0 else "1"
             gen_busca = escolher_genero_mb(g.get("genres"), (g.get("tags") or []) + (grupo.get("tags") or []))
             ordem = (coletanea, rel.get("status") != "Official", grupo.get("primary-type") != "Album", homonimo(album, nome_art), data[:4], dif >= 10, data)
             opcoes.append((ordem, {"titulo": g["title"], "artista": nome_art, "album": album,
                                    "ano": data[:4] if data != "9999" else "", "faixa": faixa if str(faixa).isdigit() else "",
-                                   "disco": "1", "genero": gen_busca,
+                                   "disco": disco, "genero": gen_busca,
                                    "release": rel.get("id"), "release_group": grupo.get("id"), "recording": g.get("id"),
                                    "capas": ["https://coverartarchive.org/release/%s/front-500" % rel.get("id"),
                                              "https://coverartarchive.org/release-group/%s/front-500" % grupo.get("id")],
@@ -759,7 +778,7 @@ def montar_ficha(vid, info, pasta, cancelado, prontas, i, tempo_audio, capa_pres
         if not achado and any("falhou" in x for x in log):
             f["v"] = 0   # tenta identificar de novo na proxima vez
         f["tempo"] = {"audio_s": round(tempo_audio, 1), "busca_s": round(time.time() - inicio, 1)}
-        (pasta / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
+        salvar_json_atomico(pasta / (vid + ".json"), f)
     except Exception as e:
         log.append("capa/ficha falhou: %s" % str(e)[:150])
     publicar(cancelado, prontas, i, f)
@@ -781,17 +800,27 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
     ficha, audio = pasta / (vid + ".json"), pasta / (vid + ".m4a")
     salva_antiga = None
     if ficha.exists() and audio.exists():  # ja baixada: retoma de onde parou
-        salva = json.loads(ficha.read_text(encoding="utf-8"))
-        salva_antiga = salva
-        if reaproveitar(salva):
-            if salva.get("capa_origem") not in ("manual", "escolha"):
-                if aplicar_capa_salva(salva.get("artista"), salva.get("album"), pasta / (vid + ".jpg")):
-                    salva["capa"] = True
-                    salva["capa_origem"] = "cache"
-                    salva["capa_t"] = int(time.time() * 1000)
-                    ficha.write_text(json.dumps(salva, ensure_ascii=False), encoding="utf-8")
-            publicar(cancelado, prontas, i, salva)
-            return
+        salva = None
+        try:
+            lida = json.loads(ficha.read_text(encoding="utf-8"))
+            if isinstance(lida, dict):
+                salva = lida
+        except (OSError, ValueError, TypeError):
+            salva = None
+        if salva is not None:
+            salva_antiga = salva
+            if reaproveitar(salva):
+                if salva.get("capa_origem") not in ("manual", "escolha"):
+                    if aplicar_capa_salva(salva.get("artista"), salva.get("album"), pasta / (vid + ".jpg")):
+                        salva["capa"] = True
+                        salva["capa_origem"] = "cache"
+                        salva["capa_t"] = int(time.time() * 1000)
+                        try:
+                            salvar_json_atomico(ficha, salva)
+                        except OSError as e:
+                            print("Ficha nao atualizada:", e)
+                publicar(cancelado, prontas, i, salva)
+                return
     marcar(cancelado, msg="Baixando: %s" % (item.get("title") or vid))
     info, erro, inicio = None, "", time.time()
     for tentativa in range(3):
@@ -812,9 +841,17 @@ def baixar_faixa(i, item, total, pasta, cancelado, prontas, falhas, buscas, tare
     if cancelado.is_set():
         return
     if not info:
-        falhas.append("%s: %s" % (item.get("title") or vid, erro))
+        with trava:
+            if not cancelado.is_set():
+                falhas.append("%s: %s" % (item.get("title") or vid, erro))
         return
-    tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio, salva_antiga))
+    try:
+        with trava:
+            if cancelado.is_set():
+                return
+            tarefas.append(buscas.submit(montar_ficha, vid, info, pasta, cancelado, prontas, i, time.time() - inicio, salva_antiga))
+    except RuntimeError:
+        return
 
 
 def esperar(tarefas, cancelado):
@@ -888,40 +925,74 @@ def destino_livre(pasta, nome):
     return destino
 
 
-def caminho_no_zip(f, num, estrutura):
-    artista, titulo = limpar_nome(f["artista"]), limpar_nome(f["titulo"])
-    prefixo = "%02d - " % num if num else ""
+def caminho_no_zip(f, num, estrutura, disco=0, multi_disco=False):
+    artista, titulo = limpar_nome(f.get("artista")), limpar_nome(f.get("titulo"))
+    if multi_disco and disco > 0:
+        prefixo = "D%d-%02d - " % (disco, num) if num else "D%d - " % disco
+    else:
+        prefixo = "%02d - " % num if num else ""
     if estrutura == "tudo_junto":
         return "%s%s - %s" % (prefixo, artista, titulo)
     if estrutura == "artista":
         return "%s/%s%s" % (artista, prefixo, titulo)
-    return "%s/%s/%s%s" % (artista, limpar_nome(f["album"]), prefixo, titulo)
+    return "%s/%s/%s%s" % (artista, limpar_nome(f.get("album")), prefixo, titulo)
 
 
 def gerar_zip(pasta, nome, faixas, estrutura="artista_album", saida=None):
     destino = destino_livre(saida or SAIDA, "autoipod - %s" % limpar_nome(nome))
+    incluidas = [f for f in faixas if f.get("incluir", True)]
+    discos_por_album = {}
+    for f in incluidas:
+        chave = (norm_busca(f.get("artista")), chave_album(f.get("album")))
+        d = _numero_int(f.get("disco"), 0)
+        discos_por_album.setdefault(chave, set()).add(d if d > 0 else 1)
+    albuns_multi_disco = {k for k, ds in discos_por_album.items() if len(ds) > 1 or any(d > 1 for d in ds)}
+
     usados, lista = set(), ["#EXTM3U"]
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_STORED) as z:
-        for f in faixas:
-            if not f.get("incluir", True):
-                continue
+        for f in incluidas:
             audio, capa = pasta / (f["id"] + ".m4a"), pasta / (f["id"] + ".jpg")
             m = MP4(audio)
             if m.tags is None:
                 m.add_tags()
-            m["\xa9nam"], m["\xa9ART"], m["\xa9alb"] = f["titulo"], f["artista"], f["album"]
-            m["aART"] = f["artista"]
-            num = int(f["faixa"]) if str(f["faixa"]).isdigit() else 0
-            if num:
+            for atomo, campo in (("\xa9nam", "titulo"), ("\xa9ART", "artista"), ("\xa9alb", "album")):
+                val = (f.get(campo) or "").strip()
+                if val:
+                    m[atomo] = val
+                else:
+                    m.pop(atomo, None)
+            art_val = (f.get("artista") or "").strip()
+            if art_val:
+                m["aART"] = art_val
+            else:
+                m.pop("aART", None)
+            num = _numero_int(f.get("faixa"), 0)
+            if num > 0:
                 m["trkn"] = [(num, 0)]
-            if f["ano"]:
-                m["\xa9day"] = f["ano"]
-            if f.get("genero"):
-                m["\xa9gen"] = f["genero"]
+            else:
+                m.pop("trkn", None)
+            disco = _numero_int(f.get("disco"), 0)
+            if disco > 0:
+                m["disk"] = [(disco, 0)]
+            else:
+                m.pop("disk", None)
+            ano_val = (f.get("ano") or "").strip()
+            if ano_val:
+                m["\xa9day"] = ano_val
+            else:
+                m.pop("\xa9day", None)
+            gen_val = (f.get("genero") or "").strip()
+            if gen_val:
+                m["\xa9gen"] = gen_val
+            else:
+                m.pop("\xa9gen", None)
             if capa.exists():
                 m["covr"] = [MP4Cover(capa.read_bytes(), imageformat=MP4Cover.FORMAT_JPEG)]
+            else:
+                m.pop("covr", None)
             m.save()
-            base = caminho_no_zip(f, num, estrutura)
+            chave = (norm_busca(f.get("artista")), chave_album(f.get("album")))
+            base = caminho_no_zip(f, num, estrutura, disco=disco, multi_disco=chave in albuns_multi_disco)
             caminho, n = base + ".m4a", 2
             while caminho.lower() in usados:
                 caminho, n = "%s (%d).m4a" % (base, n), n + 1
@@ -1292,10 +1363,7 @@ def buscar_tracklist_album(artista, album, locais=None, forcar=False):
 
     if resultado and arq_cache:
         try:
-            arq_cache.parent.mkdir(parents=True, exist_ok=True)
-            tmp = arq_cache.with_suffix(".tmp")
-            tmp.write_text(json.dumps(resultado, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, arq_cache)
+            salvar_json_atomico(arq_cache, resultado, indent=1)
         except OSError:
             pass
     return resultado or {"fonte": "", "ano": "", "genero": "", "capa": "", "faixas": []}
@@ -1451,7 +1519,9 @@ def processar_faltantes(artista, album, ano, genero, capa_url, alvos, cancelado)
                 entradas = buscar_no_youtube(consulta)
                 candidatos_yt = ranquear_videos(entradas, dur_alvo, tit_alvo, artista, vids_usados)
                 if not candidatos_yt:
-                    falhas.append("%s: nenhum vídeo compatível encontrado." % tit_alvo)
+                    with trava:
+                        if not cancelado.is_set():
+                            falhas.append("%s: nenhum vídeo compatível encontrado." % tit_alvo)
                     continue
 
                 escolhido, info = None, None
@@ -1465,11 +1535,15 @@ def processar_faltantes(artista, album, ano, genero, capa_url, alvos, cancelado)
                     if dur_alvo and not cand.get("duration") and not audio.exists():
                         try:
                             meta = obter_video(vid, pasta, False) or {}
+                            if cancelado.is_set():
+                                return
                             dur_real = meta.get("duration")
                             if dur_real and not _duracao_compativel(dur_real, dur_alvo):
                                 ultimo_erro = "duração real incompatível (%ds)" % int(dur_real)
                                 continue
                         except Exception as e_meta:
+                            if cancelado.is_set():
+                                return
                             ultimo_erro = resumo_erro(e_meta)
                             continue
                     marcar(cancelado, msg="Baixando (%d/%d): %s" % (i, len(alvos), cand.get("title") or tit_alvo))
@@ -1482,10 +1556,16 @@ def processar_faltantes(artista, album, ano, genero, capa_url, alvos, cancelado)
                             break
                         ultimo_erro = "arquivo M4A não foi criado"
                     except Exception as e_dl:
+                        if cancelado.is_set():
+                            return
                         ultimo_erro = resumo_erro(e_dl)
 
+                if cancelado.is_set():
+                    return
                 if not escolhido:
-                    falhas.append("%s: %s" % (tit_alvo, ultimo_erro or "nenhum vídeo pôde ser baixado."))
+                    with trava:
+                        if not cancelado.is_set():
+                            falhas.append("%s: %s" % (tit_alvo, ultimo_erro or "nenhum vídeo pôde ser baixado."))
                     continue
 
                 vid = escolhido["id"]
@@ -1510,10 +1590,16 @@ def processar_faltantes(artista, album, ano, genero, capa_url, alvos, cancelado)
                     "canal": info.get("uploader") or escolhido.get("uploader") or "",
                     "log": ["baixado pela galeria (filtro duracao=%ds)" % dur_alvo],
                 }
-                (pasta / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
+                if cancelado.is_set():
+                    return
+                salvar_json_atomico(pasta / (vid + ".json"), f)
                 publicar(cancelado, prontas, i, f)
             except Exception as e:
-                falhas.append("%s: %s" % (tit_alvo, resumo_erro(e)))
+                if cancelado.is_set():
+                    return
+                with trava:
+                    if not cancelado.is_set():
+                        falhas.append("%s: %s" % (tit_alvo, resumo_erro(e)))
         if cancelado.is_set():
             return
         if not prontas:
@@ -1626,7 +1712,7 @@ a.alb-card{display:flex;flex-direction:column;gap:4px;border:1px solid #888;bord
 </div>
 <p><small>No YouTube: {{f.original}}</small></p>
 <audio controls preload="none" src="/audio/{{f.id}}" style="width:100%;margin:6px 0"></audio>
-{% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('genero','Gênero'),('faixa','Nº da faixa'),('ano','Ano')] %}
+{% for k,r in [('titulo','Título'),('artista','Artista'),('album','Álbum'),('genero','Gênero'),('faixa','Nº da faixa'),('disco','Disco'),('ano','Ano')] %}
 <div>{{r}}<input type=text name="{{k}}_{{f.id}}" value="{{f.get(k, '')}}" {% if k in ('titulo','artista') %}data-google="{{f.id}}"{% endif %}></div>{% endfor %}
 </div>{% endfor %}<button>Gerar ZIP</button></form>
 <div id="crop-modal" role="dialog" aria-modal="true" aria-label="Recortar capa">
@@ -2003,7 +2089,9 @@ def baixar():
     url = request.form.get("url", "").strip()
     host = urlparse(url).hostname or ""
     if not (host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")):
-        estado.update(fase="erro", msg="Isso nao parece um link do YouTube.")
+        with trava:
+            if estado["fase"] != "baixando":
+                estado.update(fase="erro", msg="Isso nao parece um link do YouTube.")
         return redirect("/")
     global cancelamento
     with trava:
@@ -2085,14 +2173,15 @@ def buscar_capas():
 
 @app.post("/capa/<vid>")
 def atualizar_capa(vid):
-    if not re.fullmatch(r"[\w-]+", vid) or not estado["pasta"]:
+    if not re.fullmatch(r"[\w-]+", vid):
         abort(404)
     with trava:
-        f = encontrar_faixa(vid)
-    if not f:
+        pasta = estado["pasta"]
+        f = encontrar_faixa(vid) if pasta else None
+    if not pasta or not f:
         abort(404)
 
-    destino = estado["pasta"] / (vid + ".jpg")
+    destino = pasta / (vid + ".jpg")
     salva_cache = False
     origem = "escolha"
 
@@ -2146,7 +2235,7 @@ def atualizar_capa(vid):
         f["capa"] = True
         f["capa_origem"] = origem
         f["capa_t"] = ts
-        (estado["pasta"] / (vid + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
+        salvar_json_atomico(pasta / (vid + ".json"), f)
     return jsonify({"ok": True, "capa": "/capa/%s?t=%d" % (vid, ts), "salva_cache": salva_cache})
 
 
@@ -2316,24 +2405,36 @@ def pasta_saida():
 
 @app.post("/zip")
 def zipar():
-    if estado["fase"] != "revisar":
-        return redirect("/")
-    escolhidas = []
-    for i, f in enumerate(estado["faixas"]):
-        for k in ("titulo", "artista", "album", "genero", "faixa", "ano"):
-            f[k] = request.form.get("%s_%s" % (k, f["id"]), f.get(k, "")).strip()
-        f["incluir"] = ("usar%d" % i) in request.form
-        (estado["pasta"] / (f["id"] + ".json")).write_text(json.dumps(f, ensure_ascii=False), encoding="utf-8")
-        if f["incluir"]:
-            escolhidas.append(f)
-    if not escolhidas:
-        estado.update(aviso="Marque pelo menos uma música em \"Incluir música\" para gerar o ZIP.")
-        return redirect("/")
+    with trava:
+        if estado["fase"] != "revisar" or not estado["pasta"]:
+            return redirect("/")
+        pasta = estado["pasta"]
+        nome = estado["nome"]
+        escolhidas = []
+        try:
+            for i, f in enumerate(estado["faixas"]):
+                for k in ("titulo", "artista", "album", "genero", "faixa", "disco", "ano"):
+                    f[k] = request.form.get("%s_%s" % (k, f["id"]), f.get(k, "")).strip()
+                f["incluir"] = ("usar%d" % i) in request.form
+                salvar_json_atomico(pasta / (f["id"] + ".json"), f)
+                if f["incluir"]:
+                    escolhidas.append(dict(f))
+        except Exception as e:
+            estado.update(fase="erro", msg=str(e)[:400])
+            return redirect("/")
+        if not escolhidas:
+            estado.update(aviso="Marque pelo menos uma música em \"Incluir música\" para gerar o ZIP.")
+            return redirect("/")
+        estado.update(aviso="")
     try:
-        onde, aviso = exportar(estado["pasta"], estado["nome"], escolhidas)
-        estado.update(fase="pronto", zip=onde, aviso=aviso)
+        onde, aviso = exportar(pasta, nome, escolhidas)
+        with trava:
+            if estado["fase"] == "revisar" and estado["pasta"] == pasta:
+                estado.update(fase="pronto", zip=onde, aviso=aviso)
     except Exception as e:
-        estado.update(fase="erro", msg=str(e)[:400])
+        with trava:
+            if estado["fase"] == "revisar" and estado["pasta"] == pasta:
+                estado.update(fase="erro", msg=str(e)[:400])
     return redirect("/")
 
 
