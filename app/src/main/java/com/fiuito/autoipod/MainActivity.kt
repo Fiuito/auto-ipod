@@ -158,7 +158,8 @@ class MainActivity : ComponentActivity() {
             moveTaskToBack(true)
             return
         }
-        if (web.url?.startsWith("${SERVIDOR}config") == true) {
+        val atual = web.url ?: ""
+        if (atual.startsWith("${SERVIDOR}config") || atual.startsWith("${SERVIDOR}album")) {
             web.loadUrl(SERVIDOR)
             return
         }

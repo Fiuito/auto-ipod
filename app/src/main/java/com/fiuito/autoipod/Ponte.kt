@@ -22,6 +22,13 @@ object Ponte {
 
     @Volatile
     private var aviso = ""
+    @Volatile
+    private var ultimaAtualizacao = 0L
+    private val travaAtualizacao = Any()
+    private val intervaloAtualizacaoOk = 30L * 60L * 1000L
+    private val intervaloAtualizacaoErro = 10L * 60L * 1000L
+    @Volatile
+    private var ultimaAtualizacaoOk = false
 
     /**
      * Threads criadas pelo Python nao tem class loader, e o commons-io 2.5 (usado pela
@@ -81,24 +88,35 @@ object Ponte {
     }
 
     /** O yt-dlp embutido envelhece rapido: atualiza a cada nova playlist. */
-    private fun atualizar() {
-        val tentativas = listOf<Pair<String, () -> Unit>>(
-            "STABLE" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.STABLE); Unit },
-            "NIGHTLY" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.NIGHTLY); Unit },
-            "download direto" to { baixarYtdlpDireto() }
-        )
-        var motivo = ""
-        for ((nome, tentar) in tentativas) {
-            try {
-                tentar()
-                aviso = ""
+    private fun atualizar(forcar: Boolean = true) {
+        synchronized(travaAtualizacao) {
+            val agora = System.currentTimeMillis()
+            val intervalo = if (ultimaAtualizacaoOk) intervaloAtualizacaoOk else intervaloAtualizacaoErro
+            if (!forcar && ultimaAtualizacao > 0L && (agora - ultimaAtualizacao) < intervalo) {
                 return
-            } catch (t: Throwable) {   // inclui Error, como ExceptionInInitializerError
-                Log.w("autoipod", "Nao atualizou o yt-dlp ($nome)", t)
-                motivo = "${t.javaClass.simpleName}: ${t.cause?.message ?: t.message}"
             }
+            val tentativas = listOf<Pair<String, () -> Unit>>(
+                "STABLE" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.STABLE); Unit },
+                "NIGHTLY" to { YoutubeDL.getInstance().updateYoutubeDL(contexto, YoutubeDL.UpdateChannel.NIGHTLY); Unit },
+                "download direto" to { baixarYtdlpDireto() }
+            )
+            var motivo = ""
+            for ((nome, tentar) in tentativas) {
+                try {
+                    tentar()
+                    aviso = ""
+                    ultimaAtualizacao = System.currentTimeMillis()
+                    ultimaAtualizacaoOk = true
+                    return
+                } catch (t: Throwable) {   // inclui Error, como ExceptionInInitializerError
+                    Log.w("autoipod", "Nao atualizou o yt-dlp ($nome)", t)
+                    motivo = "${t.javaClass.simpleName}: ${t.cause?.message ?: t.message}"
+                }
+            }
+            ultimaAtualizacao = System.currentTimeMillis()
+            ultimaAtualizacaoOk = false
+            aviso = "Não foi possível atualizar o yt-dlp; usando a versão do APK. ($motivo)"
         }
-        aviso = "Não foi possível atualizar o yt-dlp; usando a versão do APK. ($motivo)"
     }
 
     private fun executar(pedido: YoutubeDLRequest): String {
@@ -139,18 +157,37 @@ object Ponte {
     @JvmStatic
     fun cancelar() {
         prepararThread()
-        ativos.forEach { YoutubeDL.getInstance().destroyProcessById(it) }
+        ativos.toList().forEach { id ->
+            try {
+                YoutubeDL.getInstance().destroyProcessById(id)
+            } catch (t: Throwable) {
+                Log.w("autoipod", "Falha ao encerrar processo $id", t)
+            }
+        }
     }
 
     @JvmStatic
     fun listar(url: String): String {
         iniciar()
-        atualizar()
+        atualizar(forcar = true)
+        return executarLista(url)
+    }
+
+    /** Busca rapida (ex.: ytsearch5:) sem repetir updateYoutubeDL em cada faixa do lote. */
+    @JvmStatic
+    fun buscar(url: String): String {
+        iniciar()
+        atualizar(forcar = false)
+        return executarLista(url)
+    }
+
+    private fun executarLista(url: String): String {
         val pedido = YoutubeDLRequest(url)
         pedido.addOption("--flat-playlist")
         pedido.addOption("--no-warnings")
         pedido.addOption("--ignore-errors")
         pedido.addOption("--dump-single-json")
+        pedido.addOption("--cache-dir", File(contexto.cacheDir, "yt-dlp").absolutePath)
         return executar(pedido)
     }
 
