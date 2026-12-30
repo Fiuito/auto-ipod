@@ -23,20 +23,31 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.9'
-      # mesma chave de assinatura entre compilacoes, para atualizar o app sem desinstalar
-      - uses: actions/cache@v5
-        with:
-          path: ~/.android/debug.keystore
-          key: chave-debug-v1
+
+      # decodifica a chave fixa dos Secrets (nao expira como o cache)
+      - name: Decodificar keystore de assinatura
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/autoipod.jks
+
       # o yt-dlp da biblioteca e antigo: este arquivo (mesmo nome do recurso) o substitui no APK
       - name: Embutir o yt-dlp mais recente
         run: |
           mkdir -p app/src/main/res/raw
           curl -fL --retry 3 -o app/src/main/res/raw/ytdlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
           echo "yt-dlp embutido: $(python -I app/src/main/res/raw/ytdlp --version)"
-      - run: gradle assembleDebug --stacktrace
+
+      - name: Compilar APK
+        env:
+          KEYSTORE_PATH: autoipod.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --stacktrace
+
       - uses: actions/upload-artifact@v6
         with:
           name: autoipod-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

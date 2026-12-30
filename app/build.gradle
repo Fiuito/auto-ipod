@@ -12,9 +12,28 @@ android {
         applicationId 'com.fiuito.autoipod'
         minSdk 24
         targetSdk 35
-        versionCode 9
-        versionName '8.1'
+        versionCode 10
+        versionName '8.4'
         ndk { abiFilters 'arm64-v8a' }   // celulares atuais (64 bits)
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv('KEYSTORE_PATH')
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv('KEYSTORE_PASSWORD')
+                keyAlias System.getenv('KEY_ALIAS')
+                keyPassword System.getenv('KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+        }
     }
 
     // o youtubedl-android precisa dos binarios extraidos no aparelho
