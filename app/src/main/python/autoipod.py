@@ -568,81 +568,237 @@ def pedir(url, params, intervalo, chave, log, timeout=20, max_espera=None, tenta
     return {}
 
 
+_BADGE_PARA_VARIANTE = {
+    "Instrumental": "instrumental",
+    "Ao vivo": "live",
+    "Acústico": "acustico",
+    "Remix": "remix",
+    "Cover": "cover",
+}
+
+
+def _variantes_chave_alt(item):
+    titulo = item.get("titulo") or ""
+    album = item.get("album") or ""
+    vars_ch = set(_variantes_candidato(titulo, album))
+    if re.search(r"\b(?:covers?|tribute)\b", _sufixo_titulo(titulo) + " " + album, re.I):
+        vars_ch.add("cover")
+    for b in (item.get("badges") or []):
+        v = _BADGE_PARA_VARIANTE.get(b)
+        if v:
+            vars_ch.add(v)
+    return tuple(sorted(vars_ch))
+
+
 def _chave_dedup_alt(item):
     return (
         norm_busca(item.get("titulo")),
         norm_busca(item.get("artista")),
         chave_album(item.get("album")),
-        (item.get("fonte") or "").strip(),
+        _variantes_chave_alt(item),
     )
 
 
+def _capas_validas_item(item):
+    vistas, out = set(), []
+    for u in list(item.get("capas") or []) + ([item.get("capa")] if item.get("capa") else []):
+        u_ok = _capa_url_segura(u)
+        if u_ok and u_ok not in vistas:
+            vistas.add(u_ok)
+            out.append(u_ok)
+    return out
+
+
+def _duracao_item(item):
+    d = _numero_int(item.get("duracao"), 0)
+    if d > 0:
+        return d
+    return _numero_int(item.get("duracao_seg"), 0)
+
+
+def _chave_ordem_segura(ordem):
+    if isinstance(ordem, tuple):
+        return tuple((0, int(x)) if isinstance(x, bool) else (0, x) if isinstance(x, (int, float)) else (1, str(x)) for x in ordem)
+    return ((0, ordem) if isinstance(ordem, (int, float, bool)) else (1, str(ordem)),)
+
+
+def _mesclar_alternativas(vencedor, outro):
+    merged = dict(vencedor)
+    capas_m = _capas_validas_item(vencedor)
+    vistos_c = set(capas_m)
+    for u in _capas_validas_item(outro):
+        if u not in vistos_c:
+            vistos_c.add(u)
+            capas_m.append(u)
+    if "capas" in vencedor or "capas" in outro:
+        merged["capas"] = capas_m
+    if "capa" in vencedor or "capa" in outro:
+        merged["capa"] = capas_m[0] if capas_m else ""
+    dur_v, dur_o = _duracao_item(vencedor), _duracao_item(outro)
+    dur_m = dur_v if dur_v > 0 else dur_o
+    if dur_m > 0:
+        if "duracao" in vencedor or "duracao" in outro or "duracao_seg" not in vencedor:
+            merged["duracao"] = dur_m
+        if "duracao_seg" in vencedor or "duracao_seg" in outro:
+            merged["duracao_seg"] = dur_m
+    faixa_v, faixa_o = str(vencedor.get("faixa") or "").strip(), str(outro.get("faixa") or "").strip()
+    if (not faixa_v.isdigit() and faixa_o.isdigit()) or (not faixa_v and faixa_o):
+        merged["faixa"] = faixa_o
+    disco_v, disco_o = str(vencedor.get("disco") or "").strip(), str(outro.get("disco") or "").strip()
+    if (_numero_int(disco_v, 0) <= 0 and _numero_int(disco_o, 0) > 0) or (not disco_v and disco_o):
+        merged["disco"] = disco_o
+    ano_v, ano_o = str(vencedor.get("ano") or "").strip(), str(outro.get("ano") or "").strip()
+    if (not re.fullmatch(r"\d{4}", ano_v) and re.fullmatch(r"\d{4}", ano_o)) or (not ano_v and ano_o):
+        merged["ano"] = ano_o
+    gen_v = formatar_genero(vencedor.get("genero"))
+    gen_o = formatar_genero(outro.get("genero"))
+    if not gen_v and gen_o:
+        merged["genero"] = gen_o
+    if not merged.get("badges") and outro.get("badges"):
+        merged["badges"] = list(outro.get("badges") or [])
+    return merged
+
+
 def _dedup_alternativas(lista, limite=6, excluir_chave=None):
-    """Agrupa reedicoes do mesmo album/fonte mantendo a edicao com capa valida e mais antiga."""
+    """Agrupa duplicatas entre fontes preservando variantes reais e mesclando campos mais completos."""
     grupos = {}
     for ordem, item in lista:
         chave = _chave_dedup_alt(item)
         if excluir_chave is not None and chave == excluir_chave:
             continue
-        capas_ok = [u for u in (item.get("capas") or []) if _capa_url_segura(u)]
+        capas_ok = _capas_validas_item(item)
+        dur_val = _duracao_item(item)
         ano = str(item.get("ano") or "")
         ano_ord = ano if re.fullmatch(r"\d{4}", ano) else "9999"
         has_faixa = 0 if str(item.get("faixa") or "").isdigit() else 1
-        qualidade = (0 if capas_ok else 1, ano_ord, has_faixa, ordem)
+        ordem_k = _chave_ordem_segura(ordem)
+        qualidade = (0 if capas_ok else 1, 0 if dur_val > 0 else 1, ano_ord, has_faixa, ordem_k)
         atual = grupos.get(chave)
-        if atual is None or qualidade < atual[0]:
-            grupos[chave] = (qualidade, ordem, item)
+        if atual is None:
+            grupos[chave] = (qualidade, ordem_k, dict(item))
+        else:
+            q_at, ord_at, item_at = atual
+            if qualidade < q_at:
+                grupos[chave] = (qualidade, min(ord_at, ordem_k), _mesclar_alternativas(item, item_at))
+            else:
+                grupos[chave] = (q_at, min(ord_at, ordem_k), _mesclar_alternativas(item_at, item))
     escolhidos = sorted(grupos.values(), key=lambda g: g[1])
     out = [g[2] for g in escolhidos]
     return out[:limite] if limite is not None else out
 
 
+def _coletar_cids_resgate(resultados, artista, cids_ja_buscados=None):
+    """Seleciona collectionIds de albuns de estudio do mesmo artista para resgate via /lookup."""
+    ja = cids_ja_buscados or set()
+    cands = {}
+    for g in resultados or []:
+        cid = g.get("collectionId")
+        if not cid:
+            continue
+        cid_s = str(cid).strip()
+        if not cid_s.isdigit() or cid_s in ja:
+            continue
+        col = (g.get("collectionName") or "").strip()
+        if not col:
+            continue
+        art_cand = (g.get("artistName") or "").strip()
+        col_art = (g.get("collectionArtistName") or "").strip()
+        if artista and parecido(artista, art_cand) < 0.8 and (not col_art or parecido(artista, col_art) < 0.8):
+            continue
+        if (COLETANEA.search(col) or col_art == "Various Artists"
+                or _variantes_candidato("", col) or re.search(r" - (Single|EP)$", col)):
+            continue
+        if _numero_int(g.get("discCount"), 1) >= 3 or _numero_int(g.get("discNumber"), 1) >= 3:
+            continue
+        expl = 0 if (g.get("collectionExplicitness") or "").lower() == "explicit" else 1
+        data_c = (g.get("releaseDate") or "9999")[:10]
+        rank_c = (expl, data_c, cid_s)
+        if cid_s not in cands or rank_c < cands[cid_s]:
+            cands[cid_s] = rank_c
+    return [cid_s for cid_s, _ in sorted(cands.items(), key=lambda kv: kv[1])]
+
+
+def _avaliar_item_itunes(g, titulo, artista, duracao, quer, dica):
+    tit_raw = g.get("trackName")
+    if not tit_raw:
+        return None
+    aceita, firme = confere(titulo, artista, tit_raw, g.get("artistName"))
+    album = g.get("collectionName") or ""
+    tem = _variantes_candidato(tit_raw, album)
+    if not aceita or not quer <= tem:
+        return None
+    disc_num = max(1, _numero_int(g.get("discNumber"), 1))
+    disc_count = max(disc_num, _numero_int(g.get("discCount"), 1))
+    quer_box = bool(re.search(r"\b(?:box|complete|colet[aâ]nea|compila[cç][aã]o)\b", titulo, re.I))
+    box_set = disc_num >= 3 or disc_count >= 3 or bool(re.search(r"\bbox\s+(?:set|cd|de|\d+)\b|^box\b|\bcaixa\b|the complete|obra completa", album, re.I))
+    coletanea = (bool(COLETANEA.search(album)) or g.get("collectionArtistName") == "Various Artists"
+                 or (box_set and not quer_box))
+    multi_disco = disc_num >= 2 and not quer_box
+    mesmo_nome = homonimo(album, g.get("artistName"))
+    single = bool(re.search(r" - (Single|EP)$", album))
+    versao = bool((tem - quer) & {"live", "remix", "instrumental"})
+    dur_s = round(g["trackTimeMillis"] / 1000) if g.get("trackTimeMillis") else 0
+    dif = abs(dur_s - duracao) if dur_s and duracao else 30
+    dif_grande = dif >= 10
+    data = (g.get("releaseDate") or "9999")[:10]
+    extra = bool(re.search(r"deluxe|expanded|anniversary|edition", album, re.I))
+    no_dvd = len(norm(album)) if dica and norm(album) and norm(album) in dica else 0
+    all_caps = _parece_all_caps(tit_raw) or _parece_all_caps(album)
+    ordem = (-no_dvd, coletanea, versao, multi_disco, single, mesmo_nome, all_caps, dif_grande, data[:4], extra, data)
+    arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
+    album_limpo = re.sub(r" - (Single|EP)$", "", album)
+    item = {"titulo": sem_extras(tit_raw), "artista": g["artistName"],
+            "album": album_limpo, "ano": data[:4] if data != "9999" else "",
+            "faixa": str(g.get("trackNumber") or ""),
+            "disco": str(disc_num),
+            "disc_count": disc_count,
+            "genero": formatar_genero(g.get("primaryGenreName")),
+            "duracao": dur_s, "fonte": "iTunes",
+            "capas": [arte] if arte else [],
+            "certo": firme and not (coletanea or versao or mesmo_nome),
+            "coletanea": coletanea, "versao": versao,
+            "box_set": box_set,
+            "multi_disco": multi_disco, "single": single,
+            "all_caps": all_caps, "dif_grande": dif_grande,
+            "badges": _badges_variante(tit_raw, album_limpo, raw_album=album, coletanea=coletanea)}
+    return ordem, item
+
+
 def buscar_itunes(titulo, artista, duracao, log, coletar=None):
     quer, dica = pedida(titulo), dica_dvd(titulo)
     opcoes = []
+    cids_buscados = set()
+    lookups_feitos = 0
+
+    def tem_estudio_limpo():
+        return any(
+            not o[1].get("coletanea") and not o[1].get("versao")
+            and not o[1].get("single") and not homonimo(o[1].get("album"), o[1].get("artista"))
+            for o in opcoes
+        )
+
     for pais in ("BR", "US"):
         dados = pedir("https://itunes.apple.com/search",
                       {"term": " ".join([artista, base(titulo) if quer or dica else titulo] + (["live"] if "live" in quer else [])).strip(), "entity": "song", "limit": 50, "country": pais}, 1.2, "iTunes", log)
-        for g in dados.get("results", []):
-            aceita, firme = confere(titulo, artista, g.get("trackName"), g.get("artistName"))
-            album = g.get("collectionName") or ""
-            tem = _variantes_candidato(g.get("trackName"), album)
-            if not aceita or not quer <= tem:
-                continue
-            disco_int = _numero_int(g.get("discNumber"), 1)
-            disc_count = _numero_int(g.get("discCount"), 1)
-            quer_box = bool(re.search(r"\b(?:box|complete|colet[aâ]nea|compila[cç][aã]o)\b", titulo, re.I))
-            box_set = disco_int >= 3 or disc_count >= 3 or bool(re.search(r"\bbox\s+(?:set|cd|de|\d+)\b|^box\b|\bcaixa\b|the complete|obra completa", album, re.I))
-            coletanea = (bool(COLETANEA.search(album)) or g.get("collectionArtistName") == "Various Artists"
-                         or (box_set and not quer_box))
-            multi_disco = disco_int >= 2 and not quer_box
-            mesmo_nome = homonimo(album, g.get("artistName"))
-            single = bool(re.search(r" - (Single|EP)$", album))
-            versao = bool((tem - quer) & {"live", "remix", "instrumental"})
-            dur_s = round(g["trackTimeMillis"] / 1000) if g.get("trackTimeMillis") else 0
-            dif = abs(dur_s - duracao) if dur_s and duracao else 30
-            dif_grande = dif >= 10
-            data = (g.get("releaseDate") or "9999")[:10]
-            extra = bool(re.search(r"deluxe|expanded|anniversary|edition", album, re.I))
-            no_dvd = len(norm(album)) if dica and norm(album) and norm(album) in dica else 0
-            all_caps = _parece_all_caps(g.get("trackName")) or _parece_all_caps(album)
-            ordem = (-no_dvd, coletanea, versao, multi_disco, single, mesmo_nome, all_caps, dif_grande, data[:4], extra, data)
-            arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
-            album_limpo = re.sub(r" - (Single|EP)$", "", album)
-            tit_raw = g["trackName"]
-            item = {"titulo": sem_extras(tit_raw), "artista": g["artistName"],
-                    "album": album_limpo, "ano": data[:4] if data != "9999" else "",
-                    "faixa": str(g.get("trackNumber") or ""),
-                    "disco": str(disco_int),
-                    "genero": formatar_genero(g.get("primaryGenreName")),
-                    "duracao": dur_s, "fonte": "iTunes",
-                    "capas": [arte] if arte else [],
-                    "certo": firme and not (coletanea or versao or mesmo_nome),
-                    "coletanea": coletanea, "versao": versao,
-                    "multi_disco": multi_disco, "single": single,
-                    "all_caps": all_caps, "dif_grande": dif_grande,
-                    "badges": _badges_variante(tit_raw, album_limpo, raw_album=album, coletanea=coletanea)}
-            opcoes.append((ordem, item))
+        resultados = dados.get("results", [])
+        for g in resultados:
+            av = _avaliar_item_itunes(g, titulo, artista, duracao, quer, dica)
+            if av is not None:
+                opcoes.append(av)
+        # Resgate generico de faixas explicitas omitidas pelo /search via /lookup (max 2 chamadas)
+        if not tem_estudio_limpo() and lookups_feitos < 2:
+            for cid_s in _coletar_cids_resgate(resultados, artista, cids_buscados):
+                if lookups_feitos >= 2 or tem_estudio_limpo():
+                    break
+                cids_buscados.add(cid_s)
+                lookups_feitos += 1
+                lk = pedir("https://itunes.apple.com/lookup",
+                           {"id": cid_s, "entity": "song", "limit": 200, "country": pais}, 1.2, "iTunes", log)
+                for g in lk.get("results", []):
+                    if g.get("wrapperType") == "track" and g.get("kind") == "song":
+                        av = _avaliar_item_itunes(g, titulo, artista, duracao, quer, dica)
+                        if av is not None:
+                            opcoes.append(av)
         # So retorna cedo de BR se ja houver opcao de estudio limpa (disco 1) e alternativas distintas
         if pais == "BR" and opcoes:
             melhor = min(opcoes, key=lambda o: o[0])
@@ -1188,6 +1344,11 @@ def processar(url, cancelado):
                 (SAIDA / "autoipod-relatorio.txt").write_text(json.dumps(faixas, ensure_ascii=False, indent=1), encoding="utf-8")
             except OSError as e:
                 print("Relatorio nao salvo:", e)
+                msg_rel = "Não consegui salvar o relatório em %s (%s)." % (SAIDA, str(e)[:120])
+                with trava:
+                    if not cancelado.is_set():
+                        atual = (estado.get("aviso") or "").strip()
+                        estado["aviso"] = ("%s %s" % (atual, msg_rel)).strip() if atual else msg_rel
         minutos, segundos = divmod(int(time.time() - comeco), 60)
         marcar(cancelado, fase="revisar", msg="", duracao="%d min %02d s" % (minutos, segundos))
     except Exception as e:
@@ -2764,11 +2925,16 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
             return atual is None
         return False
 
-    def art_compativel(cand_art):
+    def art_score(cand_art):
         if not artista:
-            return True
-        sc = _score_match_ac(artista, cand_art, min_ratio=0.72)
-        return sc is not None or parecido(artista, cand_art) >= 0.72
+            return 0
+        sc_a = _score_match_ac(artista, cand_art, min_ratio=0.72)
+        if sc_a is not None:
+            return 0 if sc_a[0] == 0 else (1 if sc_a[0] <= 2 else 2)
+        return 2 if parecido(artista, cand_art) >= 0.72 else 3
+
+    def art_compativel(cand_art):
+        return art_score(cand_art) < 3
 
     def quer_variantes(texto_q):
         qv = pedida(texto_q or "")
@@ -2808,7 +2974,7 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
         return (tributo, sc[0], sc[1], f_ord, len(nome), sem_acento(nome).lower())
 
     def ordem_album(it, sc, raw_alb=""):
-        art_mis = 0 if art_compativel(it.get("artista", "")) else 1
+        art_mis = art_score(it.get("artista", ""))
         badges = it.get("badges") or []
         var_pen = 1 if any(b in ("Instrumental", "Ao vivo", "Remix", "Cover") and b.lower() not in ("ao vivo" if "live" in quer_q else "",) for b in badges) else 0
         if "live" in quer_q and "Ao vivo" in badges and not any(b in ("Instrumental", "Remix", "Cover") for b in badges):
@@ -2826,7 +2992,7 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
         return (art_mis, col_pen, var_pen, sng_pen, sc[0], sc[1], rem_pen, sem_capa, ano_ord, sem_acento(raw_alb or it.get("album", "")).lower())
 
     def ordem_titulo(it, sc):
-        art_mis = 0 if art_compativel(it.get("artista", "")) else 1
+        art_mis = art_score(it.get("artista", ""))
         badges = it.get("badges") or []
         nao_pedidas = set()
         if "instrumental" not in quer_q:
@@ -2891,41 +3057,83 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
             return {}
         return pedir("https://itunes.apple.com/search",
                      {"term": termo, "entity": entity, "limit": lim, "country": pais},
-                     0.8, "iTunes", log, timeout=min(4.0, tr), max_espera=0.8, tentativas=1)
+                     0.8, "iTunes", log, timeout=min(4.0, tr), max_espera=min(2.0, tr), tentativas=1)
 
     remotos = 0
+    online_encontrados = 0
     if campo == "titulo" and termo:
+        tem_titulo_limpo = False
+        lookup_titulo_feito = False
+        cids_titulo_buscados = set()
+
+        def processar_track_itunes_ac(g):
+            nonlocal remotos, online_encontrados, tem_titulo_limpo
+            tit_raw = (g.get("trackName") or "").strip()
+            if not tit_raw:
+                return
+            tit_limpo = sem_extras(tit_raw)
+            if qn:
+                sc = _score_match_ac(base(q_limpo), base(tit_limpo), min_ratio=0.72)
+                if sc is None:
+                    return
+            else:
+                sc = (0, -1.0)
+            raw_alb = (g.get("collectionName") or "").strip()
+            alb_limpo = re.sub(r" - (Single|EP)$", "", raw_alb)
+            art_nome = (g.get("artistName") or "").strip()
+            disc_num = max(1, _numero_int(g.get("discNumber"), 1))
+            disc_count = max(disc_num, _numero_int(g.get("discCount"), 1))
+            coletanea = bool(COLETANEA.search(raw_alb)) or g.get("collectionArtistName") == "Various Artists" or disc_count >= 3
+            badges = _badges_variante(tit_raw, alb_limpo, raw_album=raw_alb, coletanea=coletanea)
+            arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
+            it = {"fonte": "iTunes", "titulo": tit_limpo, "artista": art_nome,
+                  "album": alb_limpo, "ano": (g.get("releaseDate") or "")[:4],
+                  "faixa": str(g.get("trackNumber") or ""), "disco": str(disc_num),
+                  "genero": formatar_genero(g.get("primaryGenreName")),
+                  "duracao": round(g["trackTimeMillis"] / 1000) if g.get("trackTimeMillis") else 0,
+                  "capa": arte, "coletanea": coletanea, "badges": badges}
+            online_encontrados += 1
+            if registrar(it, ("t", norm_busca(art_nome), norm_busca(tit_limpo), chave_album(alb_limpo)), ordem_titulo(it, sc)):
+                remotos += 1
+            nao_pedidas_t = set()
+            if "instrumental" not in quer_q:
+                nao_pedidas_t.add("Instrumental")
+            if "live" not in quer_q:
+                nao_pedidas_t.add("Ao vivo")
+            if "remix" not in quer_q:
+                nao_pedidas_t.add("Remix")
+            if "cover" not in quer_q:
+                nao_pedidas_t.add("Cover")
+            if "acustico" not in quer_q:
+                nao_pedidas_t.add("Acústico")
+            if (art_compativel(art_nome) and not coletanea
+                    and not re.search(r" - (Single|EP)$", raw_alb)
+                    and not homonimo(alb_limpo, art_nome)
+                    and not any(b in nao_pedidas_t for b in badges)):
+                tem_titulo_limpo = True
+
         for pais in ("BR", "US"):
             if tempo_restante() < 1.0:
                 break
             dados = itunes_busca("song", pais, lim=20)
-            for g in dados.get("results", []):
-                tit_raw = (g.get("trackName") or "").strip()
-                if not tit_raw:
-                    continue
-                tit_limpo = sem_extras(tit_raw)
-                if qn:
-                    sc = _score_match_ac(base(q_limpo), base(tit_limpo), min_ratio=0.72)
-                    if sc is None:
-                        continue
-                else:
-                    sc = (0, -1.0)
-                raw_alb = (g.get("collectionName") or "").strip()
-                alb_limpo = re.sub(r" - (Single|EP)$", "", raw_alb)
-                art_nome = (g.get("artistName") or "").strip()
-                disco_int = _numero_int(g.get("discNumber"), 1)
-                coletanea = bool(COLETANEA.search(raw_alb)) or g.get("collectionArtistName") == "Various Artists" or disco_int >= 3
-                badges = _badges_variante(tit_raw, alb_limpo, raw_album=raw_alb, coletanea=coletanea)
-                arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
-                it = {"fonte": "iTunes", "titulo": tit_limpo, "artista": art_nome,
-                      "album": alb_limpo, "ano": (g.get("releaseDate") or "")[:4],
-                      "faixa": str(g.get("trackNumber") or ""), "disco": str(disco_int),
-                      "genero": formatar_genero(g.get("primaryGenreName")),
-                      "duracao": round(g["trackTimeMillis"] / 1000) if g.get("trackTimeMillis") else 0,
-                      "capa": arte, "coletanea": coletanea, "badges": badges}
-                if registrar(it, ("t", norm_busca(art_nome), norm_busca(tit_limpo), chave_album(alb_limpo)), ordem_titulo(it, sc)):
-                    remotos += 1
-            if remotos >= 4:
+            resultados = dados.get("results", [])
+            for g in resultados:
+                processar_track_itunes_ac(g)
+            # Resgate de 1 /lookup no collectionId explicito mais promissor quando falta faixa limpa
+            if not tem_titulo_limpo and not lookup_titulo_feito and tempo_restante() >= 1.0:
+                cids_cand = _coletar_cids_resgate(resultados, artista, cids_titulo_buscados)
+                if cids_cand:
+                    cid_resgate = cids_cand[0]
+                    cids_titulo_buscados.add(cid_resgate)
+                    lookup_titulo_feito = True
+                    tr = tempo_restante()
+                    lk = pedir("https://itunes.apple.com/lookup",
+                               {"id": cid_resgate, "entity": "song", "limit": 200, "country": pais},
+                               0.8, "iTunes", log, timeout=min(4.0, tr), max_espera=min(2.0, tr), tentativas=1)
+                    for g in lk.get("results", []):
+                        if g.get("wrapperType") == "track" and g.get("kind") == "song":
+                            processar_track_itunes_ac(g)
+            if (remotos >= 4 and tem_titulo_limpo) or (lookup_titulo_feito and tem_titulo_limpo):
                 break
         if remotos < 3 and q_limpo and tempo_restante() >= 1.2:
             qr = 'recording:"%s"' % q_limpo.replace('"', " ")
@@ -2959,6 +3167,7 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
                       "genero": escolher_genero_mb(g.get("genres"), g.get("tags")),
                       "duracao": round(g["length"] / 1000) if g.get("length") else 0,
                       "capa": capa_mb, "coletanea": coletanea, "badges": badges}
+                online_encontrados += 1
                 if registrar(it, ("t", norm_busca(na), norm_busca(tit_raw), chave_album(raw_alb)), ordem_titulo(it, sc)):
                     remotos += 1
 
@@ -2972,6 +3181,7 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
             if sc is None:
                 continue
             it = {"fonte": "iTunes", "artista": nome, "genero": formatar_genero(g.get("primaryGenreName"))}
+            online_encontrados += 1
             if registrar(it, ("a", norm_busca(nome)), ordem_artista(nome, sc, "iTunes")):
                 remotos += 1
         if remotos < 3 and tempo_restante() >= 1.2:
@@ -2985,39 +3195,64 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
                 if sc is None:
                     continue
                 it = {"fonte": "MusicBrainz", "artista": nome, "genero": escolher_genero_mb(g.get("genres"), g.get("tags"))}
+                online_encontrados += 1
                 if registrar(it, ("a", norm_busca(nome)), ordem_artista(nome, sc, "MusicBrainz")):
                     remotos += 1
 
     elif campo == "album" and termo:
+        achou_alb_forte = False
+
+        def registrar_album_itunes(g):
+            nonlocal remotos, online_encontrados, achou_alb_forte
+            raw_alb = (g.get("collectionName") or "").strip()
+            if not raw_alb:
+                return
+            alb_limpo = re.sub(r" - (Single|EP)$", "", raw_alb)
+            art_nome = (g.get("artistName") or "").strip()
+            if qn:
+                sc = _score_match_ac(q_limpo, alb_limpo, min_ratio=0.65, usar_limpar_album=True)
+                if sc is None:
+                    return
+            elif artista and not art_compativel(art_nome):
+                return
+            else:
+                sc = (0, -1.0)
+            disc_count = max(1, _numero_int(g.get("discCount"), 1))
+            disc_num = max(1, _numero_int(g.get("discNumber"), 1))
+            coletanea = (bool(COLETANEA.search(raw_alb)) or g.get("collectionArtistName") == "Various Artists"
+                         or disc_count >= 3 or disc_num >= 3)
+            badges = _badges_variante("", alb_limpo, raw_album=raw_alb, coletanea=coletanea)
+            arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
+            it = {"fonte": "iTunes", "album": alb_limpo,
+                  "artista": art_nome, "ano": (g.get("releaseDate") or "")[:4],
+                  "genero": formatar_genero(g.get("primaryGenreName")),
+                  "capa": arte, "coletanea": coletanea, "badges": badges}
+            online_encontrados += 1
+            if registrar(it, ("alb", norm_busca(art_nome), chave_album(alb_limpo)), ordem_album(it, sc, raw_alb)):
+                remotos += 1
+            if (sc[0] == 0 and art_score(art_nome) <= 1 and not coletanea
+                    and not any(b in ("Instrumental", "Ao vivo", "Remix", "Cover", "Single/EP") for b in badges)):
+                achou_alb_forte = True
+
         for pais in ("BR", "US"):
             if tempo_restante() < 1.0:
                 break
             dados = itunes_busca("album", pais, lim=20)
             for g in dados.get("results", []):
-                raw_alb = (g.get("collectionName") or "").strip()
-                if not raw_alb:
-                    continue
-                alb_limpo = re.sub(r" - (Single|EP)$", "", raw_alb)
-                art_nome = (g.get("artistName") or "").strip()
-                if qn:
-                    sc = _score_match_ac(q_limpo, alb_limpo, min_ratio=0.65, usar_limpar_album=True)
-                    if sc is None:
-                        continue
-                elif artista and not art_compativel(art_nome):
-                    continue
-                else:
-                    sc = (0, -1.0)
-                coletanea = bool(COLETANEA.search(raw_alb)) or g.get("collectionArtistName") == "Various Artists"
-                badges = _badges_variante("", alb_limpo, raw_album=raw_alb, coletanea=coletanea)
-                arte = _capa_url_segura((g.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"))
-                it = {"fonte": "iTunes", "album": alb_limpo,
-                      "artista": art_nome, "ano": (g.get("releaseDate") or "")[:4],
-                      "genero": formatar_genero(g.get("primaryGenreName")),
-                      "capa": arte, "coletanea": coletanea, "badges": badges}
-                if registrar(it, ("alb", norm_busca(art_nome), chave_album(alb_limpo)), ordem_album(it, sc, raw_alb)):
-                    remotos += 1
-            if remotos >= 4:
+                registrar_album_itunes(g)
+            if remotos >= 4 and achou_alb_forte:
                 break
+        # Fallback por entity=song (1 chamada) quando entity=album omite o album principal (ex.: album explicito)
+        if not achou_alb_forte and tempo_restante() >= 1.0:
+            dados_song = itunes_busca("song", "BR", lim=50)
+            cids_vistos = set()
+            for g in dados_song.get("results", []):
+                cid_s = str(g.get("collectionId") or "").strip()
+                if cid_s and cid_s in cids_vistos:
+                    continue
+                if cid_s:
+                    cids_vistos.add(cid_s)
+                registrar_album_itunes(g)
         if remotos < 3 and q_limpo and tempo_restante() >= 1.2:
             qa = 'releasegroup:"%s"' % q_limpo.replace('"', " ")
             if artista:
@@ -3041,15 +3276,23 @@ def buscar_metadados_opcoes(campo, q, artista="", album="", titulo="", limite=8)
                       "ano": (g.get("first-release-date") or "")[:4],
                       "genero": escolher_genero_mb(g.get("genres"), g.get("tags")),
                       "capa": capa_mb, "coletanea": coletanea, "badges": badges}
+                online_encontrados += 1
                 if registrar(it, ("alb", norm_busca(na), chave_album(raw_alb)), ordem_album(it, sc, raw_alb)):
                     remotos += 1
 
     opcoes = [v[1] for v in sorted(candidatos_ac.values(), key=lambda x: x[0])[:limite]]
-    teve_erro_api = any(("ocupado" in x or "429" in x or "403" in x or "503" in x or "timeout" in x.lower() or "timed out" in x.lower()) for x in log)
-    if not opcoes:
-        aviso = "API ocupada" if teve_erro_api else "Sem resultados online"
-    elif teve_erro_api and remotos == 0:
+
+    def _eh_erro_ocupado(msg):
+        ml = msg.lower()
+        return any(tok in ml for tok in ("ocupado", "429", "403", "503", "timeout", "timed out"))
+
+    itunes_erro_ocupado = any(x.startswith("iTunes ") and _eh_erro_ocupado(x) for x in log)
+    if online_encontrados > 0:
+        aviso = ""
+    elif itunes_erro_ocupado:
         aviso = "API ocupada"
+    elif not opcoes:
+        aviso = "Sem resultados online"
     else:
         aviso = ""
     return opcoes, aviso
